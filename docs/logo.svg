@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-label="VozLink">
+  <defs>
+    <linearGradient id="fondo" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6D79FF"/>
+      <stop offset="1" stop-color="#4752C4"/>
+    </linearGradient>
+  </defs>
+  <rect x="12" y="12" width="232" height="232" rx="58" fill="url(#fondo)"/>
+  <path d="M70 82 L112 174 L154 82" fill="none" stroke="#FFFFFF" stroke-width="24" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M178 96 Q198 128 178 160" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" opacity="0.55"/>
+  <path d="M198 78 Q232 128 198 178" fill="none" stroke="#FFFFFF" stroke-width="14" stroke-linecap="round" opacity="0.3"/>
+  <circle cx="196" cy="64" r="16" fill="#3DD68C" stroke="#3A44A8" stroke-width="6"/>
+</svg>

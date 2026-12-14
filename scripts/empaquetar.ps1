@@ -1,5 +1,6 @@
-﻿# Empaqueta VozLink para distribuirlo tal cual: compila en release y deja en
-# dist\VozLink\ el ejecutable, las cuatro DLL de Steam, steam_appid.txt y LEEME.txt.
+﻿# Empaqueta VozLink para distribuirlo tal cual: compila en release, deja en
+# dist\VozLink\ el ejecutable, las cuatro DLL de Steam, steam_appid.txt y LEEME.txt,
+# y genera dist\VozLink-<versión>-win64.zip listo para adjuntar a una release.
 #
 # Uso:
 #   powershell -ExecutionPolicy Bypass -File scripts\empaquetar.ps1
@@ -75,7 +76,35 @@ if (Test-Path $leeme) {
     [System.IO.File]::WriteAllText((Join-Path $destino "LEEME.txt"), $texto, [System.Text.UTF8Encoding]::new($true))
 }
 
+# ZIP listo para publicar: dist\VozLink-<versión>-win64.zip con carpeta VozLink\ dentro.
+$version = "0.0.0"
+$lineaVersion = Select-String -Path (Join-Path $raiz "Cargo.toml") -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+if ($lineaVersion) { $version = $lineaVersion.Matches[0].Groups[1].Value }
+
+$zip = Join-Path $raiz "dist\VozLink-$version-win64.zip"
+if (Test-Path $zip) {
+    Remove-Item -Path $zip -Force
+}
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+# Se escribe entrada a entrada para que el ZIP use siempre "/" como separador
+# (Windows PowerShell 5.1 crearía rutas con "\" al usar CreateFromDirectory).
+$flujoZip = [System.IO.File]::Open($zip, [System.IO.FileMode]::CreateNew)
+$archivoZip = New-Object System.IO.Compression.ZipArchive($flujoZip, [System.IO.Compression.ZipArchiveMode]::Create)
+try {
+    foreach ($archivo in (Get-ChildItem -Path $destino -File | Sort-Object Name)) {
+        $entrada = $archivoZip.CreateEntry("VozLink/" + $archivo.Name, [System.IO.Compression.CompressionLevel]::Optimal)
+        $salida = $entrada.Open()
+        $origen = [System.IO.File]::OpenRead($archivo.FullName)
+        try { $origen.CopyTo($salida) } finally { $origen.Dispose(); $salida.Dispose() }
+    }
+} finally {
+    $archivoZip.Dispose()
+    $flujoZip.Dispose()
+}
+
 Write-Host ""
 Write-Host "== Contenido de $destino =="
 Get-ChildItem -Path $destino | Sort-Object Name | Format-Table Name, Length -AutoSize
+Write-Host "ZIP: $zip ($((Get-Item $zip).Length) bytes)"
 Write-Host "Listo."
