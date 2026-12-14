@@ -1,0 +1,50 @@
+VozLink 0.1.0 — Charlas de voz por Steam, sin cuentas
+=====================================================
+
+Contenido de esta carpeta
+  vozlink.exe         La aplicación.
+  steam_api64.dll     Biblioteca de enlace de Steam (obligatoria).
+  steamclient64.dll   Cliente embebido de Steam (obligatoria).
+  tier0_s64.dll       Soporte del cliente de Steam (obligatoria).
+  vstdlib_s64.dll     Soporte del cliente de Steam (obligatoria).
+  steam_appid.txt     AppID 480 (Spacewar), el usado por GameServer anónimo.
+  LEEME.txt           Este archivo.
+
+Requisitos
+  - Windows 10/11 de 64 bits.
+  - Steam instalado en el equipo (las DLL de arriba se copiaron de ahí).
+    No hace falta cuenta de Steam, ni iniciar sesión, ni abrir Steam.
+  - Micrófono y altavoces o auriculares.
+
+Cómo se usa
+  1. Ejecuta vozlink.exe (doble clic).
+     La primera vez Windows puede pedir permiso de firewall: permite el
+     acceso en redes privadas.
+  2. Espera a que la cabecera muestre "Steam listo" con tu código VZ-....
+  3. Para crear una sala:
+       - Escribe tu apodo.
+       - En "Crear una sala", pon un nombre y, si quieres, un PIN de dígitos.
+       - Pulsa "Crear sala" y comparte el código VZ-XXXX-XXXX-XXXX (y el PIN).
+  4. Para unirte a una sala:
+       - Escribe tu apodo.
+       - Escribe el código de la sala (o el SteamID en decimal) y el PIN.
+       - Si la conexión directa no funciona, marca "Forzar ruta por relay
+         de Steam".
+       - Pulsa "Unirse".
+  5. En la sala:
+       - Botones de la barra inferior: silenciar micrófono y silenciar audio
+         (la sordera también silencia tu micro).
+       - "Participantes": quién habla (anillo verde), volumen por persona y,
+         si eres el anfitrión, "Expulsar" y "Bloquear".
+       - "Audio": micrófono, altavoz, ganancia, puerta de ruido y volumen.
+       - "Registro": lo que va pasando; se puede ocultar desde la cabecera.
+
+Notas
+  - Sólo voz; no hay chat de texto.
+  - Máximo 16 participantes por sala (anfitrión + 15 invitados).
+  - El anfitrión reenvía el audio de todos: si cierra la sala o se
+    desconecta, la sala se cierra.
+  - Cada vez que se abre VozLink se obtiene un SteamID anónimo nuevo. El
+    bloqueo de un invitado dura mientras el anfitrión no cierre VozLink.
+  - Los ajustes (apodo, dispositivos, volúmenes, PIN) no se guardan al
+    cerrar la aplicación.

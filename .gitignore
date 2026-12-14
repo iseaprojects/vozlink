@@ -1,0 +1,4 @@
+/target/
+/dist/
+*.pdb
+steam_appid.txt

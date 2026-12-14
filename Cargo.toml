@@ -1,0 +1,31 @@
+[package]
+name = "vozlink"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "VozLink - charlas de voz por la red P2P de Steam, sin cuenta ni puertos abiertos"
+license = "MIT"
+readme = "README.md"
+default-run = "vozlink"
+
+[workspace]
+
+[dependencies]
+eframe = "0.37.0"
+raw-window-handle = "0.6"
+steamworks = "0.13"
+# El transporte usa la API nativa de ISteamNetworkingSockets (puertos virtuales,
+# flags de ruta y GetConnectionInfo). Se fija la misma versión que usa
+# `steamworks` para compartir tipos.
+steamworks-sys = "=0.13.0"
+cpal = "0.15.3"
+# Códec Opus en Rust puro: no necesita cmake ni librerías C externas y el
+# ejecutable sólo depende de las DLL de Steam.
+opus1 = { version = "0.3.0", default-features = false, features = ["std", "heap"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
