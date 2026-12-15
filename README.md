@@ -50,7 +50,7 @@ los demás con un código fácil de compartir.
 
 ## 📥 Descarga
 
-Descarga la última versión desde **[Releases](https://github.com/iseaprojects/vozlink/releases/latest)** (`VozLink-0.1.1-win64.zip`).
+Entra en **[Releases](https://github.com/iseaprojects/vozlink/releases/latest)** y descarga el ZIP de la última versión (`VozLink-<versión>-win64.zip`). Ahí mismo están las notas de cada versión y su SHA-256.
 
 **Requisitos:** Windows 10/11 de 64 bits y micrófono + altavoces o auriculares.
 El ZIP ya incluye el cliente embebido de Steam: no hace falta tener Steam

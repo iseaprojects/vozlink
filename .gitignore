@@ -1,4 +1,11 @@
+# Compilación y paquetes
 /target/
 /dist/
 *.pdb
 steam_appid.txt
+
+# Carpetas del cliente embebido de Steam si se ejecuta desde la raíz
+/appcache/
+/config/
+/logs/
+/userdata/

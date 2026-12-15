@@ -1,0 +1,10 @@
+# Texto siempre en LF en el repositorio (independiente del sistema).
+* text=auto eol=lf
+
+# Recursos binarios
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.ico binary
+*.dll binary
+*.zip binary
