@@ -1,252 +1,29 @@
-//! Núcleo de VozLink: sala en estrella, lista de participantes, moderación y
-//! puente entre la interfaz, Steam y el audio.
+//! Máquina de estados de la sala, independiente de hilos y canales.
 //!
-//! # Hilos
-//!
-//! * La **interfaz** (hilo principal de egui) lee `AppView` y manda `CoreCmd`.
-//! * Este **hilo del núcleo** es el único que decide el estado de la sala. No
-//!   bloquea: sondea los canales cada 10 ms.
-//! * El **hilo de Steam** (ver `steam.rs`) posee la API de Valve y avisa con
-//!   `SteamEvent`.
-//! * El **hilo de audio** (ver `audio.rs`) posee los streams de `cpal` y avisa
-//!   con `AudioEvent`.
-//!
-//! # Sala
-//!
-//! El anfitrión es el participante 1 y el único que acepta conexiones. Cada
-//! invitado recibe un número consecutivo al entrar. El audio de un invitado
-//! llega al anfitrión, que lo mezcla en su propio equipo y lo reenvía a los
-//! demás invitados con el mismo `sender` y `seq`; el audio del anfitrión sale
-//! directamente hacia todos los invitados.
+//! `EstadoSala` recibe eventos ya normalizados (`CoreCmd`, `SteamEvent`,
+//! `AudioEvent` y el reloj) y decide qué hacer. Lo que quiere enviar al
+//! transporte o al audio no lo ejecuta directamente: lo deja en dos colas de
+//! efectos (`steam_cmd` y `audio_cmd`) que el envoltorio `Nucleo` drena.
+//! Así puede probarse de forma determinista, sin Steam ni dispositivos reales.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::mpsc::{channel, Receiver, Sender, TryRecvError};
-use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use eframe::egui;
-
-use crate::audio::{self, AudioCmd, AudioEvent, AudioHandle};
+use crate::audio::{AudioCmd, AudioEvent, AudioShared};
 use crate::code::{decode_room_code, encode_room_code, is_anon_game_server};
-use crate::protocol::{
-    self, DecodeError, Message, RejectCode, RosterEntry, MAX_NAME_BYTES, MAX_PARTICIPANTS,
-    MAX_PIN_BYTES, MAX_REASON_BYTES, MAX_ROOM_NAME_BYTES,
+use crate::core::modelo::{
+    AppView, Aviso, CoreCmd, EnlaceVista, Fase, LineaRegistro, Nivel, ParticipanteVista, Rol,
+    SteamUi,
 };
+use crate::core::texto::{
+    describir_ruta, limpiar_nombre, limpiar_pin, limpiar_sala, motivo_recortado,
+};
+use crate::core::{
+    HANDSHAKE_TIMEOUT, JOIN_TIMEOUT, MAX_LOG, MAX_PENDIENTES, NOTICE_TTL, PENDING_TIMEOUT,
+    PING_INTERVAL,
+};
+use crate::protocol::{self, DecodeError, Message, RejectCode, RosterEntry, MAX_PARTICIPANTS};
 use crate::steam::{self, SteamCmd, SteamEvent};
-use crate::steam_bootstrap;
-
-/// Cadencia del bucle del núcleo.
-const TICK: Duration = Duration::from_millis(10);
-/// Tiempo máximo para conectar con el anfitrión (incluye ICE/SDR).
-pub const JOIN_TIMEOUT: Duration = Duration::from_secs(15);
-/// Tiempo máximo para recibir WELCOME tras conectar.
-pub const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(8);
-/// Tiempo máximo que un anfitrión espera el HELLO de una conexión aceptada.
-pub const PENDING_TIMEOUT: Duration = Duration::from_secs(8);
-/// Cada cuánto se manda un PING de aplicación para medir el RTT.
-const PING_INTERVAL: Duration = Duration::from_secs(2);
-/// Cuánto dura un aviso destacado en la interfaz.
-const NOTICE_TTL: Duration = Duration::from_secs(10);
-/// Cada cuánto se republica la vista aunque no pase nada (indicadores de voz).
-const REFRESH_INTERVAL: Duration = Duration::from_millis(80);
-/// Líneas máximas del registro.
-const MAX_LOG: usize = 400;
-/// Lotes máximos de eventos procesados por vuelta para no pasar hambre.
-const MAX_LOTE: usize = 512;
-
-// ============================================================================
-// Modelo que lee la interfaz
-// ============================================================================
-
-#[derive(Clone, Debug, PartialEq)]
-pub enum SteamUi {
-    Starting,
-    Ready { id: u64, code: String },
-    Failed(String),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Fase {
-    Lobby,
-    Uniendo,
-    EnSala,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Rol {
-    Anfitrion,
-    Invitado,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Nivel {
-    Info,
-    Ok,
-    Aviso,
-    Error,
-}
-
-#[derive(Clone, Debug)]
-pub struct LineaRegistro {
-    pub nivel: Nivel,
-    pub texto: String,
-}
-
-#[derive(Clone, Debug)]
-pub struct Aviso {
-    pub nivel: Nivel,
-    pub texto: String,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct EnlaceVista {
-    pub relay: Option<bool>,
-    pub vport: Option<i32>,
-    pub ping_ms: Option<u32>,
-    pub ping_transporte_ms: Option<u32>,
-}
-
-#[derive(Clone, Debug)]
-pub struct ParticipanteVista {
-    pub id: u32,
-    pub nombre: String,
-    pub es_anfitrion: bool,
-    pub es_yo: bool,
-    pub silenciado: bool,
-    pub ensordecido: bool,
-    pub hablando: bool,
-    pub relay: Option<bool>,
-    pub vport: Option<i32>,
-    /// Mejor RTT conocido: PING/PONG de aplicación o, si no hay, el del transporte.
-    pub ping_ms: Option<u32>,
-    pub ping_transporte_ms: Option<u32>,
-    pub tramas_voz: u64,
-    pub steam_id: Option<u64>,
-}
-
-/// Copia completa del estado de la aplicación para pintar la interfaz.
-#[derive(Clone)]
-pub struct AppView {
-    pub steam: SteamUi,
-    pub fase: Fase,
-    /// Hace cuánto se entró en la fase actual.
-    pub fase_desde: Instant,
-    pub rol: Option<Rol>,
-    /// Código del GameServer propio (disponible en cuanto Steam está listo).
-    pub codigo_propio: Option<String>,
-    /// Código de la sala activa (propio si somos anfitriones, objetivo si no).
-    pub codigo_sala: Option<String>,
-    pub host_steam_id: Option<u64>,
-    pub mi_steam_id: Option<u64>,
-    pub mi_id: Option<u32>,
-    pub id_anfitrion: u32,
-    pub nombre_sala: String,
-    /// El anfitrión configuró un PIN para esta sala.
-    pub sala_con_pin: bool,
-    pub participantes: Vec<ParticipanteVista>,
-    /// SteamID de los invitados bloqueados por este anfitrión.
-    pub bloqueados: Vec<u64>,
-    pub aviso: Option<Aviso>,
-    pub registro: Vec<LineaRegistro>,
-    /// Enlace del invitado con el anfitrión.
-    pub enlace_propio: Option<EnlaceVista>,
-    pub hablando_yo: bool,
-    /// Tramas descartadas por el jitter buffer (acumulado de la sesión).
-    pub descartes_buffer: u64,
-}
-
-impl AppView {
-    fn inicial() -> Self {
-        Self {
-            steam: SteamUi::Starting,
-            fase: Fase::Lobby,
-            fase_desde: Instant::now(),
-            rol: None,
-            codigo_propio: None,
-            codigo_sala: None,
-            host_steam_id: None,
-            mi_steam_id: None,
-            mi_id: None,
-            id_anfitrion: 1,
-            nombre_sala: String::new(),
-            sala_con_pin: false,
-            participantes: Vec::new(),
-            bloqueados: Vec::new(),
-            aviso: None,
-            registro: Vec::new(),
-            enlace_propio: None,
-            hablando_yo: false,
-            descartes_buffer: 0,
-        }
-    }
-}
-
-/// Órdenes de la interfaz al núcleo.
-#[derive(Debug, Clone)]
-pub enum CoreCmd {
-    /// Crear una sala como anfitrión.
-    CrearSala {
-        nombre: String,
-        sala: String,
-        pin: String,
-    },
-    /// Entrar en la sala de otro proceso.
-    UnirseSala {
-        nombre: String,
-        codigo: String,
-        pin: String,
-        forzar_relay: bool,
-    },
-    SalirDeSala,
-    Expulsar {
-        id: u32,
-    },
-    Bloquear {
-        id: u32,
-    },
-    Desbloquear {
-        steam_id: u64,
-    },
-    CambiarSilencio(bool),
-    CambiarSordera(bool),
-    /// Ganancia lineal del micrófono (1.0 = 0 dB).
-    AjustarGananciaMicro(f32),
-    AjustarVolumenGeneral(f32),
-    /// Umbral de puerta en RMS lineal.
-    AjustarPuertaRuido(f32),
-    AjustarVolumenPeer {
-        id: u32,
-        volumen: f32,
-    },
-    ElegirMicrofono(Option<String>),
-    ElegirAltavoz(Option<String>),
-    RefrescarDispositivos,
-    DescartarAviso,
-    LimpiarRegistro,
-    Apagar,
-}
-
-/// Asa de la interfaz con el núcleo.
-#[derive(Clone)]
-pub struct CoreHandle {
-    pub cmd_tx: Sender<CoreCmd>,
-    pub view: Arc<Mutex<AppView>>,
-    pub audio: AudioHandle,
-}
-
-impl CoreHandle {
-    pub fn enviar(&self, cmd: CoreCmd) {
-        let _ = self.cmd_tx.send(cmd);
-    }
-}
-
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-// ============================================================================
-// Estado interno del núcleo
-// ============================================================================
 
 struct Pendiente {
     relay: bool,
@@ -275,15 +52,7 @@ struct Participante {
     ultimo_audio: Option<Instant>,
 }
 
-struct Nucleo {
-    ctx: egui::Context,
-    view: Arc<Mutex<AppView>>,
-    cmd_rx: Receiver<CoreCmd>,
-    audio: AudioHandle,
-    audio_rx: Receiver<AudioEvent>,
-    steam_tx: Option<Sender<SteamCmd>>,
-    steam_rx: Option<Receiver<SteamEvent>>,
-
+pub(crate) struct EstadoSala {
     steam_ui: SteamUi,
     steam_listo: bool,
     mi_steam_id: Option<u64>,
@@ -296,6 +65,9 @@ struct Nucleo {
     nombre_sala: String,
     /// PIN exigido por el anfitrión (vacío = sin PIN).
     pin_sala: String,
+    /// La sala activa tiene PIN. El invitado lo deduce del PIN que tuvo que
+    /// escribir para entrar (no se reenvía el PIN en ningún mensaje).
+    sala_con_pin: bool,
     host_steam_id: Option<u64>,
     pendientes: HashMap<u64, Pendiente>,
     participantes: HashMap<u32, Participante>,
@@ -320,41 +92,80 @@ struct Nucleo {
     nonce: u64,
     ultimo_ping: Instant,
     aviso_hasta: Option<Instant>,
-    sucio: bool,
-    ultima_publicacion: Instant,
     apagar: bool,
+
+    // Efectos pendientes de ejecutar por el envoltorio.
+    steam_cmd: Vec<SteamCmd>,
+    audio_cmd: Vec<AudioCmd>,
+
+    // Datos que el envoltorio copia a `AppView`.
+    registro: Vec<LineaRegistro>,
+    aviso: Option<Aviso>,
 }
 
-impl Nucleo {
+impl EstadoSala {
+    /// Estado recién arrancado: Steam todavía se está iniciando y estamos en el
+    /// lobby.
+    pub(crate) fn nueva() -> Self {
+        Self {
+            steam_ui: SteamUi::Starting,
+            steam_listo: false,
+            mi_steam_id: None,
+            fase: Fase::Lobby,
+            fase_desde: Instant::now(),
+            rol: None,
+            mi_id: 0,
+            host_id: 0,
+            nombre_sala: String::new(),
+            pin_sala: String::new(),
+            sala_con_pin: false,
+            host_steam_id: None,
+            pendientes: HashMap::new(),
+            participantes: HashMap::new(),
+            siguiente_id: 2,
+            bloqueados: HashSet::new(),
+            codigo_objetivo: None,
+            unirse_desde: None,
+            saludo_enviado: None,
+            pin_intento: String::new(),
+            mi_nombre: String::new(),
+            enlace_host: EnlaceVista::default(),
+            ping_host_pendiente: None,
+            roster_inicial: false,
+            muteado: false,
+            ensordecido: false,
+            muteado_previo: false,
+            nonce: 0,
+            ultimo_ping: Instant::now(),
+            aviso_hasta: None,
+            apagar: false,
+            steam_cmd: Vec::new(),
+            audio_cmd: Vec::new(),
+            registro: Vec::new(),
+            aviso: None,
+        }
+    }
+
     // --- Utilidades de publicación -------------------------------------------
 
-    fn registrar(&self, nivel: Nivel, texto: impl Into<String>) {
-        let mut v = lock(&self.view);
-        v.registro.push(LineaRegistro {
+    /// Añade una línea al registro (que el envoltorio copiará a la vista).
+    pub(crate) fn registrar(&mut self, nivel: Nivel, texto: impl Into<String>) {
+        self.registro.push(LineaRegistro {
             nivel,
             texto: texto.into(),
         });
-        if v.registro.len() > MAX_LOG {
-            let sobran = v.registro.len() - MAX_LOG;
-            v.registro.drain(..sobran);
+        if self.registro.len() > MAX_LOG {
+            let sobran = self.registro.len() - MAX_LOG;
+            self.registro.drain(..sobran);
         }
     }
 
     /// Registra una línea y la muestra como aviso destacado.
     fn avisar(&mut self, nivel: Nivel, texto: impl Into<String>) {
         let texto = texto.into();
-        let mut v = lock(&self.view);
-        v.registro.push(LineaRegistro {
-            nivel,
-            texto: texto.clone(),
-        });
-        if v.registro.len() > MAX_LOG {
-            let sobran = v.registro.len() - MAX_LOG;
-            v.registro.drain(..sobran);
-        }
-        v.aviso = Some(Aviso { nivel, texto });
+        self.registrar(nivel, texto.clone());
+        self.aviso = Some(Aviso { nivel, texto });
         self.aviso_hasta = Some(Instant::now() + NOTICE_TTL);
-        self.ctx.request_repaint();
     }
 
     fn poner_fase(&mut self, fase: Fase) {
@@ -362,16 +173,17 @@ impl Nucleo {
             self.fase = fase;
             self.fase_desde = Instant::now();
         }
-        self.sucio = true;
     }
 
-    fn enviar_steam(&self, cmd: SteamCmd) {
-        if let Some(tx) = &self.steam_tx {
-            let _ = tx.send(cmd);
-        }
+    fn enviar_steam(&mut self, cmd: SteamCmd) {
+        self.steam_cmd.push(cmd);
     }
 
-    fn enviar_mensaje(&self, peer: u64, msg: &Message, reliable: bool) {
+    fn enviar_audio(&mut self, cmd: AudioCmd) {
+        self.audio_cmd.push(cmd);
+    }
+
+    fn enviar_mensaje(&mut self, peer: u64, msg: &Message, reliable: bool) {
         if matches!(msg, Message::Audio { .. }) {
             return;
         }
@@ -383,7 +195,7 @@ impl Nucleo {
         });
     }
 
-    fn enviar_rechazo(&self, peer: u64, code: RejectCode, motivo: &str) {
+    fn enviar_rechazo(&mut self, peer: u64, code: RejectCode, motivo: &str) {
         self.enviar_mensaje(
             peer,
             &Message::Reject {
@@ -392,6 +204,126 @@ impl Nucleo {
             },
             true,
         );
+    }
+
+    // --- Interfaz con el envoltorio ------------------------------------------
+
+    /// Efectos para el hilo de Steam acumulados desde la última llamada.
+    pub(crate) fn tomar_steam(&mut self) -> Vec<SteamCmd> {
+        std::mem::take(&mut self.steam_cmd)
+    }
+
+    /// Efectos para el hilo de audio acumulados desde la última llamada.
+    pub(crate) fn tomar_audio(&mut self) -> Vec<AudioCmd> {
+        std::mem::take(&mut self.audio_cmd)
+    }
+
+    pub(crate) fn apagar(&self) -> bool {
+        self.apagar
+    }
+
+    /// El entorno no tiene las DLL del cliente de Steam: se informa en la vista.
+    pub(crate) fn marcar_entorno_no_listo(&mut self, texto: &str) {
+        self.steam_listo = false;
+        self.steam_ui = SteamUi::Failed(texto.to_string());
+        self.avisar(Nivel::Error, texto);
+    }
+
+    /// Instantánea para la interfaz. `audio` y `hablantes` vienen del hilo de
+    /// audio; aquí sólo se leen.
+    pub(crate) fn vista(
+        &self,
+        audio: &AudioShared,
+        hablantes: &HashSet<u32>,
+        descartes: u64,
+    ) -> AppView {
+        let rol = self.rol;
+        let mi_id = (self.mi_id != 0).then_some(self.mi_id);
+
+        let mut participantes: Vec<ParticipanteVista> = self
+            .participantes
+            .values()
+            .map(|p| {
+                let es_yo = Some(p.id) == mi_id;
+                let hablando = if es_yo {
+                    audio.in_room && audio.gate_open && !audio.muted && !audio.deafened
+                } else {
+                    hablantes.contains(&p.id)
+                };
+                let (relay, vport, ping_app, ping_trans) = if rol == Some(Rol::Invitado) {
+                    if p.es_anfitrion {
+                        (
+                            self.enlace_host.relay,
+                            self.enlace_host.vport,
+                            self.enlace_host.ping_ms,
+                            self.enlace_host.ping_transporte_ms,
+                        )
+                    } else {
+                        (None, None, None, None)
+                    }
+                } else {
+                    (p.relay, p.vport, p.ping_app, p.ping_transporte)
+                };
+                ParticipanteVista {
+                    id: p.id,
+                    nombre: p.nombre.clone(),
+                    es_anfitrion: p.es_anfitrion,
+                    es_yo,
+                    silenciado: p.silenciado,
+                    ensordecido: p.ensordecido,
+                    hablando,
+                    relay,
+                    vport,
+                    ping_ms: ping_app.or(ping_trans),
+                    ping_transporte_ms: ping_trans,
+                    tramas_voz: p.tramas_voz_rx,
+                    steam_id: if rol == Some(Rol::Anfitrion) || p.es_anfitrion {
+                        Some(p.steam_id)
+                    } else {
+                        None
+                    },
+                }
+            })
+            .collect();
+        participantes.sort_by_key(|p| (!p.es_anfitrion, p.id));
+
+        let mut bloqueados: Vec<u64> = self.bloqueados.iter().copied().collect();
+        bloqueados.sort_unstable();
+
+        let codigo_sala = match (self.fase, self.rol) {
+            (Fase::EnSala, Some(Rol::Anfitrion)) => self.mi_steam_id.map(encode_room_code),
+            _ => self.codigo_objetivo.clone(),
+        };
+        let enlace_propio = if rol == Some(Rol::Invitado) && self.fase != Fase::Lobby {
+            Some(self.enlace_host.clone())
+        } else {
+            None
+        };
+
+        let mut v = AppView::inicial();
+        v.steam = self.steam_ui.clone();
+        v.fase = self.fase;
+        v.fase_desde = self.fase_desde;
+        v.rol = self.rol;
+        v.codigo_propio = match &self.steam_ui {
+            SteamUi::Ready { code, .. } => Some(code.clone()),
+            _ => None,
+        };
+        v.codigo_sala = codigo_sala;
+        v.host_steam_id = self.host_steam_id;
+        v.mi_steam_id = self.mi_steam_id;
+        v.mi_id = mi_id;
+        v.id_anfitrion = if self.host_id != 0 { self.host_id } else { 1 };
+        v.nombre_sala = self.nombre_sala.clone();
+        v.sala_con_pin = self.sala_con_pin;
+        v.participantes = participantes;
+        v.bloqueados = bloqueados;
+        v.enlace_propio = enlace_propio;
+        v.hablando_yo = audio.in_room && audio.gate_open && !audio.muted && !audio.deafened;
+        v.descartes_buffer = descartes;
+        v.aviso = self.aviso.clone();
+        v.registro = self.registro.clone();
+        v
     }
 
     // --- Roster ---------------------------------------------------------------
@@ -412,19 +344,22 @@ impl Nucleo {
         lista
     }
 
-    fn broadcast_roster(&self) {
+    fn broadcast_roster(&mut self) {
         if self.rol != Some(Rol::Anfitrion) || self.fase != Fase::EnSala {
             return;
         }
         let data = protocol::encode(&Message::Roster {
             participants: self.roster_actual(),
         });
-        for p in self.participantes.values() {
-            if p.es_anfitrion {
-                continue;
-            }
+        let destinos: Vec<u64> = self
+            .participantes
+            .values()
+            .filter(|p| !p.es_anfitrion)
+            .map(|p| p.steam_id)
+            .collect();
+        for peer in destinos {
             self.enviar_steam(SteamCmd::Send {
-                peer: p.steam_id,
+                peer,
                 data: data.clone(),
                 reliable: true,
             });
@@ -435,8 +370,7 @@ impl Nucleo {
     fn tras_cambio_roster(&mut self) {
         self.broadcast_roster();
         let ids: Vec<u32> = self.participantes.keys().copied().collect();
-        self.audio.send(AudioCmd::SetRoster(ids));
-        self.sucio = true;
+        self.enviar_audio(AudioCmd::SetRoster(ids));
     }
 
     fn sincronizar_estado_propio(&mut self) {
@@ -463,7 +397,6 @@ impl Nucleo {
             }
             None => {}
         }
-        self.sucio = true;
     }
 
     // --- Sesión ---------------------------------------------------------------
@@ -476,6 +409,7 @@ impl Nucleo {
         self.host_id = 0;
         self.nombre_sala.clear();
         self.pin_sala.clear();
+        self.sala_con_pin = false;
         self.host_steam_id = None;
         self.codigo_objetivo = None;
         self.unirse_desde = None;
@@ -487,10 +421,9 @@ impl Nucleo {
         self.enlace_host = EnlaceVista::default();
         self.ping_host_pendiente = None;
         self.roster_inicial = false;
-        self.audio.send(AudioCmd::SetInRoom(false));
-        self.audio.send(AudioCmd::ResetPlayback);
-        self.audio.send(AudioCmd::SetRoster(Vec::new()));
-        self.sucio = true;
+        self.enviar_audio(AudioCmd::SetInRoom(false));
+        self.enviar_audio(AudioCmd::ResetPlayback);
+        self.enviar_audio(AudioCmd::SetRoster(Vec::new()));
     }
 
     fn anfitrion_cerrar_sala(&mut self) {
@@ -538,8 +471,7 @@ impl Nucleo {
 
     // --- Eventos de Steam -----------------------------------------------------
 
-    fn procesar_steam(&mut self, ev: SteamEvent) {
-        self.sucio = true;
+    pub(crate) fn procesar_steam(&mut self, ev: SteamEvent) {
         match ev {
             SteamEvent::Log(texto) => self.registrar(Nivel::Info, texto),
             SteamEvent::LogonFailed(texto) => {
@@ -598,6 +530,23 @@ impl Nucleo {
                     });
                     return;
                 }
+                let ya_pendiente = self.pendientes.contains_key(&peer);
+                let es_reconexion = self
+                    .participantes
+                    .values()
+                    .any(|p| !p.es_anfitrion && p.steam_id == peer);
+                if !ya_pendiente && !es_reconexion && self.pendientes.len() >= MAX_PENDIENTES {
+                    self.enviar_steam(SteamCmd::DisconnectPeer {
+                        peer,
+                        reason: 0,
+                        flush: false,
+                    });
+                    self.registrar(
+                        Nivel::Aviso,
+                        "[Sala] Demasiadas conexiones pendientes; se rechazó una.",
+                    );
+                    return;
+                }
                 // ¿Reconexión de alguien que ya estaba? La conexión nueva manda.
                 let existente = self
                     .participantes
@@ -606,7 +555,12 @@ impl Nucleo {
                     .map(|p| (p.id, p.nombre.clone()));
                 if let Some((id, nombre)) = existente {
                     self.participantes.remove(&id);
-                    self.audio.ingest(id, 0, false, Vec::new());
+                    self.enviar_audio(AudioCmd::Ingest {
+                        sender: id,
+                        seq: 0,
+                        voice: false,
+                        data: Vec::new(),
+                    });
                     self.tras_cambio_roster();
                     self.registrar(Nivel::Aviso, format!("[Sala] {nombre} se reconectó."));
                 }
@@ -676,7 +630,12 @@ impl Nucleo {
                     .map(|p| p.id);
                 if let Some(id) = id {
                     if let Some(p) = self.participantes.remove(&id) {
-                        self.audio.ingest(id, 0, false, Vec::new());
+                        self.enviar_audio(AudioCmd::Ingest {
+                            sender: id,
+                            seq: 0,
+                            voice: false,
+                            data: Vec::new(),
+                        });
                         self.tras_cambio_roster();
                         self.registrar(
                             Nivel::Aviso,
@@ -718,7 +677,6 @@ impl Nucleo {
                     p.relay = Some(relay);
                     p.vport = Some(vport);
                     p.ping_transporte = ping_ms;
-                    self.sucio = true;
                 } else if let Some(pend) = self.pendientes.get_mut(&peer) {
                     pend.relay = relay;
                     pend.vport = vport;
@@ -735,7 +693,6 @@ impl Nucleo {
                         h.ping_transporte = ping_ms;
                     }
                 }
-                self.sucio = true;
             }
             Some(Rol::Invitado) => {}
             None => {}
@@ -743,7 +700,6 @@ impl Nucleo {
     }
 
     fn al_mensaje(&mut self, peer: u64, data: &[u8]) {
-        self.sucio = true;
         let msg = match protocol::decode(data) {
             Ok(m) => m,
             Err(DecodeError::NotVozLink) => return,
@@ -816,7 +772,12 @@ impl Nucleo {
                         }
                     }
                     if muted || deafened {
-                        self.audio.ingest(id, 0, false, Vec::new());
+                        self.enviar_audio(AudioCmd::Ingest {
+                            sender: id,
+                            seq: 0,
+                            voice: false,
+                            data: Vec::new(),
+                        });
                     }
                     if cambio {
                         self.tras_cambio_roster();
@@ -833,7 +794,12 @@ impl Nucleo {
                         reason: steam::REASON_LEFT,
                         flush: false,
                     });
-                    self.audio.ingest(id, 0, false, Vec::new());
+                    self.enviar_audio(AudioCmd::Ingest {
+                        sender: id,
+                        seq: 0,
+                        voice: false,
+                        data: Vec::new(),
+                    });
                     self.tras_cambio_roster();
                     self.registrar(Nivel::Info, format!("[Sala] {nombre} salió de la sala."));
                 }
@@ -864,7 +830,12 @@ impl Nucleo {
                         .collect();
                     // El campo `sender` del invitado no se confía: se reescribe
                     // con el número que asignó el anfitrión.
-                    self.audio.ingest(permitido_id, seq, voice, data.clone());
+                    self.enviar_audio(AudioCmd::Ingest {
+                        sender: permitido_id,
+                        seq,
+                        voice,
+                        data: data.clone(),
+                    });
                     if !destinos.is_empty() {
                         let bytes = protocol::encode(&Message::Audio {
                             sender: permitido_id,
@@ -1011,6 +982,7 @@ impl Nucleo {
                 self.mi_id = your_id;
                 self.host_id = host_id;
                 self.nombre_sala = room_name;
+                self.sala_con_pin = !self.pin_intento.is_empty();
                 self.unirse_desde = None;
                 self.saludo_enviado = None;
                 self.roster_inicial = false;
@@ -1058,11 +1030,11 @@ impl Nucleo {
                 );
                 self.poner_fase(Fase::EnSala);
                 let ids: Vec<u32> = self.participantes.keys().copied().collect();
-                self.audio.send(AudioCmd::ResetPlayback);
-                self.audio.send(AudioCmd::SetMuted(self.muteado));
-                self.audio.send(AudioCmd::SetDeafened(self.ensordecido));
-                self.audio.send(AudioCmd::SetInRoom(true));
-                self.audio.send(AudioCmd::SetRoster(ids));
+                self.enviar_audio(AudioCmd::ResetPlayback);
+                self.enviar_audio(AudioCmd::SetMuted(self.muteado));
+                self.enviar_audio(AudioCmd::SetDeafened(self.ensordecido));
+                self.enviar_audio(AudioCmd::SetInRoom(true));
+                self.enviar_audio(AudioCmd::SetRoster(ids));
                 if let Some(host) = self.host_steam_id {
                     self.enviar_mensaje(
                         host,
@@ -1133,7 +1105,12 @@ impl Nucleo {
                     }
                     p.ultimo_audio = Some(Instant::now());
                 }
-                self.audio.ingest(sender, seq, voice, data);
+                self.enviar_audio(AudioCmd::Ingest {
+                    sender,
+                    seq,
+                    voice,
+                    data,
+                });
             }
             Message::RoomClosed | Message::Bye => {
                 if self.fase == Fase::Uniendo || self.fase == Fase::EnSala {
@@ -1272,20 +1249,17 @@ impl Nucleo {
 
         self.participantes = nuevos;
         let ids: Vec<u32> = self.participantes.keys().copied().collect();
-        self.audio.send(AudioCmd::SetRoster(ids));
-        self.sucio = true;
+        self.enviar_audio(AudioCmd::SetRoster(ids));
     }
 
     // --- Eventos de audio -----------------------------------------------------
 
-    fn procesar_audio(&mut self, ev: AudioEvent) {
+    pub(crate) fn procesar_audio(&mut self, ev: AudioEvent) {
         match ev {
             AudioEvent::Log(texto) => {
                 self.registrar(Nivel::Info, texto);
-                self.sucio = true;
             }
             AudioEvent::Frame { seq, voice, data } => {
-                self.sucio = true;
                 if self.fase != Fase::EnSala || self.mi_id == 0 {
                     return;
                 }
@@ -1346,8 +1320,7 @@ impl Nucleo {
 
     // --- Órdenes de la interfaz -----------------------------------------------
 
-    fn procesar_cmd(&mut self, cmd: CoreCmd) {
-        self.sucio = true;
+    pub(crate) fn procesar_cmd(&mut self, cmd: CoreCmd) {
         match cmd {
             CoreCmd::CrearSala { nombre, sala, pin } => self.cmd_crear_sala(nombre, sala, pin),
             CoreCmd::UnirseSala {
@@ -1387,28 +1360,28 @@ impl Nucleo {
             }
             CoreCmd::CambiarSilencio(m) => self.cmd_silencio(m),
             CoreCmd::CambiarSordera(d) => self.cmd_sordera(d),
-            CoreCmd::AjustarGananciaMicro(v) => self.audio.send(AudioCmd::SetMicGain(v)),
+            CoreCmd::AjustarGananciaMicro(v) => self.enviar_audio(AudioCmd::SetMicGain(v)),
             CoreCmd::AjustarVolumenGeneral(v) => {
-                self.audio.send(AudioCmd::SetMasterVolume(v));
+                self.enviar_audio(AudioCmd::SetMasterVolume(v));
             }
-            CoreCmd::AjustarPuertaRuido(v) => self.audio.send(AudioCmd::SetGateThreshold(v)),
+            CoreCmd::AjustarPuertaRuido(v) => self.enviar_audio(AudioCmd::SetGateThreshold(v)),
             CoreCmd::AjustarVolumenPeer { id, volumen } => {
                 if id != self.mi_id {
-                    self.audio.send(AudioCmd::SetPeerVolume {
+                    self.enviar_audio(AudioCmd::SetPeerVolume {
                         id,
                         volume: volumen,
                     });
                 }
             }
-            CoreCmd::ElegirMicrofono(sel) => self.audio.send(AudioCmd::SetInputDevice(sel)),
-            CoreCmd::ElegirAltavoz(sel) => self.audio.send(AudioCmd::SetOutputDevice(sel)),
-            CoreCmd::RefrescarDispositivos => self.audio.send(AudioCmd::RefreshDevices),
+            CoreCmd::ElegirMicrofono(sel) => self.enviar_audio(AudioCmd::SetInputDevice(sel)),
+            CoreCmd::ElegirAltavoz(sel) => self.enviar_audio(AudioCmd::SetOutputDevice(sel)),
+            CoreCmd::RefrescarDispositivos => self.enviar_audio(AudioCmd::RefreshDevices),
             CoreCmd::DescartarAviso => {
                 self.aviso_hasta = None;
-                lock(&self.view).aviso = None;
+                self.aviso = None;
             }
             CoreCmd::LimpiarRegistro => {
-                lock(&self.view).registro.clear();
+                self.registro.clear();
             }
             CoreCmd::Apagar => self.cmd_apagar(),
         }
@@ -1435,6 +1408,7 @@ impl Nucleo {
         self.mi_nombre = limpiar_nombre(&nombre, "Anfitrión");
         self.nombre_sala = limpiar_sala(&sala);
         self.pin_sala = limpiar_pin(&pin);
+        self.sala_con_pin = !self.pin_sala.is_empty();
         self.rol = Some(Rol::Anfitrion);
         self.mi_id = 1;
         self.host_id = 1;
@@ -1467,11 +1441,11 @@ impl Nucleo {
             },
         );
         self.poner_fase(Fase::EnSala);
-        self.audio.send(AudioCmd::ResetPlayback);
-        self.audio.send(AudioCmd::SetMuted(self.muteado));
-        self.audio.send(AudioCmd::SetDeafened(self.ensordecido));
-        self.audio.send(AudioCmd::SetInRoom(true));
-        self.audio.send(AudioCmd::SetRoster(vec![1]));
+        self.enviar_audio(AudioCmd::ResetPlayback);
+        self.enviar_audio(AudioCmd::SetMuted(self.muteado));
+        self.enviar_audio(AudioCmd::SetDeafened(self.ensordecido));
+        self.enviar_audio(AudioCmd::SetInRoom(true));
+        self.enviar_audio(AudioCmd::SetRoster(vec![1]));
         self.ultimo_ping = Instant::now() - PING_INTERVAL;
         let codigo = encode_room_code(mi_steam);
         let con_pin = if self.pin_sala.is_empty() {
@@ -1531,6 +1505,7 @@ impl Nucleo {
         self.siguiente_id = 2;
         self.nombre_sala.clear();
         self.pin_sala.clear();
+        self.sala_con_pin = false;
         self.pendientes.clear();
         self.participantes.clear();
         self.enlace_host = EnlaceVista::default();
@@ -1539,9 +1514,9 @@ impl Nucleo {
         self.unirse_desde = Some(Instant::now());
         self.saludo_enviado = None;
         self.poner_fase(Fase::Uniendo);
-        self.audio.send(AudioCmd::ResetPlayback);
-        self.audio.send(AudioCmd::SetMuted(self.muteado));
-        self.audio.send(AudioCmd::SetDeafened(self.ensordecido));
+        self.enviar_audio(AudioCmd::ResetPlayback);
+        self.enviar_audio(AudioCmd::SetMuted(self.muteado));
+        self.enviar_audio(AudioCmd::SetDeafened(self.ensordecido));
         self.enviar_steam(SteamCmd::CloseAll {
             reason: steam::REASON_LEFT,
             flush: false,
@@ -1601,7 +1576,12 @@ impl Nucleo {
             },
             flush: true,
         });
-        self.audio.ingest(id, 0, false, Vec::new());
+        self.enviar_audio(AudioCmd::Ingest {
+            sender: id,
+            seq: 0,
+            voice: false,
+            data: Vec::new(),
+        });
         self.tras_cambio_roster();
         if bloquear {
             self.avisar(Nivel::Aviso, format!("{nombre} fue expulsado y bloqueado."));
@@ -1618,7 +1598,7 @@ impl Nucleo {
         if !self.ensordecido {
             self.muteado_previo = m;
         }
-        self.audio.send(AudioCmd::SetMuted(m));
+        self.enviar_audio(AudioCmd::SetMuted(m));
         self.sincronizar_estado_propio();
     }
 
@@ -1634,8 +1614,8 @@ impl Nucleo {
             self.ensordecido = false;
             self.muteado = self.muteado_previo;
         }
-        self.audio.send(AudioCmd::SetDeafened(self.ensordecido));
-        self.audio.send(AudioCmd::SetMuted(self.muteado));
+        self.enviar_audio(AudioCmd::SetDeafened(self.ensordecido));
+        self.enviar_audio(AudioCmd::SetMuted(self.muteado));
         self.sincronizar_estado_propio();
     }
 
@@ -1665,9 +1645,9 @@ impl Nucleo {
             reason: steam::REASON_LEFT,
             flush: true,
         });
-        self.audio.send(AudioCmd::SetInRoom(false));
-        self.audio.send(AudioCmd::ResetPlayback);
-        self.audio.send(AudioCmd::Shutdown);
+        self.enviar_audio(AudioCmd::SetInRoom(false));
+        self.enviar_audio(AudioCmd::ResetPlayback);
+        self.enviar_audio(AudioCmd::Shutdown);
         self.enviar_steam(SteamCmd::Shutdown);
         self.apagar = true;
     }
@@ -1713,18 +1693,21 @@ impl Nucleo {
         }
     }
 
-    fn tick(&mut self) {
-        let ahora = Instant::now();
+    // --- Tiempo ----------------------------------------------------------------
 
+    /// Avanza los temporizadores. El envoltorio la llama cada ~10 ms.
+    pub(crate) fn tick(&mut self, ahora: Instant) {
+        if self.apagar {
+            return;
+        }
         if self.aviso_hasta.is_some_and(|t| ahora >= t) {
             self.aviso_hasta = None;
-            lock(&self.view).aviso = None;
-            self.sucio = true;
+            self.aviso = None;
         }
 
         if self.fase == Fase::Uniendo {
             if let Some(desde) = self.unirse_desde {
-                if desde.elapsed() >= JOIN_TIMEOUT {
+                if ahora.duration_since(desde) >= JOIN_TIMEOUT {
                     self.fallo_union(
                         "No se pudo conectar a la sala (tiempo agotado). Comprueba el código y tu conexión.",
                     );
@@ -1732,7 +1715,7 @@ impl Nucleo {
                 }
             }
             if let Some(desde) = self.saludo_enviado {
-                if desde.elapsed() >= HANDSHAKE_TIMEOUT {
+                if ahora.duration_since(desde) >= HANDSHAKE_TIMEOUT {
                     self.fallo_union(
                         "El anfitrión no respondió. Comprueba el código e inténtalo de nuevo.",
                     );
@@ -1745,7 +1728,7 @@ impl Nucleo {
             let vencidos: Vec<u64> = self
                 .pendientes
                 .iter()
-                .filter(|(_, p)| p.conectado.elapsed() >= PENDING_TIMEOUT)
+                .filter(|(_, p)| ahora.duration_since(p.conectado) >= PENDING_TIMEOUT)
                 .map(|(peer, _)| *peer)
                 .collect();
             for peer in vencidos {
@@ -1762,346 +1745,8 @@ impl Nucleo {
             self.ultimo_ping = ahora;
             self.enviar_pings(ahora);
         }
-
-        if self.sucio || ahora.duration_since(self.ultima_publicacion) >= REFRESH_INTERVAL {
-            self.publicar_vista(ahora);
-        }
-    }
-
-    fn publicar_vista(&mut self, ahora: Instant) {
-        let audio = self.audio.shared();
-        let hablantes = self.audio.active_speakers();
-        let descartes = self.audio.buffer_drops();
-        let rol = self.rol;
-        let mi_id = (self.mi_id != 0).then_some(self.mi_id);
-
-        let mut participantes: Vec<ParticipanteVista> = self
-            .participantes
-            .values()
-            .map(|p| {
-                let es_yo = Some(p.id) == mi_id;
-                let hablando = if es_yo {
-                    audio.in_room && audio.gate_open && !audio.muted && !audio.deafened
-                } else {
-                    hablantes.contains(&p.id)
-                };
-                let (relay, vport, ping_app, ping_trans) = if rol == Some(Rol::Invitado) {
-                    if p.es_anfitrion {
-                        (
-                            self.enlace_host.relay,
-                            self.enlace_host.vport,
-                            self.enlace_host.ping_ms,
-                            self.enlace_host.ping_transporte_ms,
-                        )
-                    } else {
-                        (None, None, None, None)
-                    }
-                } else {
-                    (p.relay, p.vport, p.ping_app, p.ping_transporte)
-                };
-                ParticipanteVista {
-                    id: p.id,
-                    nombre: p.nombre.clone(),
-                    es_anfitrion: p.es_anfitrion,
-                    es_yo,
-                    silenciado: p.silenciado,
-                    ensordecido: p.ensordecido,
-                    hablando,
-                    relay,
-                    vport,
-                    ping_ms: ping_app.or(ping_trans),
-                    ping_transporte_ms: ping_trans,
-                    tramas_voz: p.tramas_voz_rx,
-                    steam_id: if rol == Some(Rol::Anfitrion) || p.es_anfitrion {
-                        Some(p.steam_id)
-                    } else {
-                        None
-                    },
-                }
-            })
-            .collect();
-        participantes.sort_by_key(|p| (!p.es_anfitrion, p.id));
-
-        let mut bloqueados: Vec<u64> = self.bloqueados.iter().copied().collect();
-        bloqueados.sort_unstable();
-
-        let codigo_sala = match (self.fase, self.rol) {
-            (Fase::EnSala, Some(Rol::Anfitrion)) => self.mi_steam_id.map(encode_room_code),
-            _ => self.codigo_objetivo.clone(),
-        };
-        let enlace_propio = if rol == Some(Rol::Invitado) && self.fase != Fase::Lobby {
-            Some(self.enlace_host.clone())
-        } else {
-            None
-        };
-
-        let mut v = lock(&self.view);
-        v.steam = self.steam_ui.clone();
-        v.fase = self.fase;
-        v.fase_desde = self.fase_desde;
-        v.rol = self.rol;
-        v.codigo_propio = match &self.steam_ui {
-            SteamUi::Ready { code, .. } => Some(code.clone()),
-            _ => None,
-        };
-        v.codigo_sala = codigo_sala;
-        v.host_steam_id = self.host_steam_id;
-        v.mi_steam_id = self.mi_steam_id;
-        v.mi_id = mi_id;
-        v.id_anfitrion = if self.host_id != 0 { self.host_id } else { 1 };
-        v.nombre_sala = self.nombre_sala.clone();
-        v.sala_con_pin = !self.pin_sala.is_empty();
-        v.participantes = participantes;
-        v.bloqueados = bloqueados;
-        v.enlace_propio = enlace_propio;
-        v.hablando_yo = audio.in_room && audio.gate_open && !audio.muted && !audio.deafened;
-        v.descartes_buffer = descartes;
-        drop(v);
-
-        self.ultima_publicacion = ahora;
-        self.sucio = false;
-        self.ctx.request_repaint();
-    }
-
-    // --- Bucle principal -------------------------------------------------------
-
-    fn drenar(&mut self) {
-        let mut comandos = Vec::new();
-        for _ in 0..MAX_LOTE {
-            match self.cmd_rx.try_recv() {
-                Ok(c) => comandos.push(c),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        for cmd in comandos {
-            self.procesar_cmd(cmd);
-            if self.apagar {
-                return;
-            }
-        }
-
-        let mut eventos_audio = Vec::new();
-        for _ in 0..MAX_LOTE {
-            match self.audio_rx.try_recv() {
-                Ok(e) => eventos_audio.push(e),
-                Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-            }
-        }
-        for ev in eventos_audio {
-            self.procesar_audio(ev);
-        }
-
-        if let Some(rx) = &self.steam_rx {
-            let mut eventos = Vec::new();
-            for _ in 0..MAX_LOTE {
-                match rx.try_recv() {
-                    Ok(e) => eventos.push(e),
-                    Err(TryRecvError::Empty) | Err(TryRecvError::Disconnected) => break,
-                }
-            }
-            for ev in eventos {
-                self.procesar_steam(ev);
-            }
-        }
-    }
-
-    fn ejecutar(mut self) {
-        // 1. Cliente embebido de Steam: las tres DLL de Valve junto al .exe.
-        let reporte = steam_bootstrap::prepare_environment();
-        for linea in &reporte.messages {
-            self.registrar(Nivel::Info, linea.clone());
-        }
-        if reporte.ready {
-            let (steam_tx, steam_rx) = steam::spawn();
-            self.steam_tx = Some(steam_tx);
-            self.steam_rx = Some(steam_rx);
-        } else {
-            let texto = "Faltan DLL del cliente embebido de Steam junto al ejecutable.";
-            self.steam_ui = SteamUi::Failed(texto.to_string());
-            self.avisar(Nivel::Error, texto);
-        }
-        self.sucio = true;
-
-        while !self.apagar {
-            match self.cmd_rx.recv_timeout(TICK) {
-                Ok(cmd) => self.procesar_cmd(cmd),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    self.cmd_apagar();
-                }
-            }
-            if self.apagar {
-                break;
-            }
-            self.drenar();
-            if self.apagar {
-                break;
-            }
-            self.tick();
-        }
-    }
-}
-
-/// Lanza el hilo del núcleo y devuelve el asa para la interfaz.
-pub fn spawn(ctx: egui::Context) -> CoreHandle {
-    let (cmd_tx, cmd_rx) = channel::<CoreCmd>();
-    let view = Arc::new(Mutex::new(AppView::inicial()));
-    let (audio, audio_rx) = audio::spawn();
-
-    let nucleo = Nucleo {
-        ctx,
-        view: Arc::clone(&view),
-        cmd_rx,
-        audio: audio.clone(),
-        audio_rx,
-        steam_tx: None,
-        steam_rx: None,
-        steam_ui: SteamUi::Starting,
-        steam_listo: false,
-        mi_steam_id: None,
-        fase: Fase::Lobby,
-        fase_desde: Instant::now(),
-        rol: None,
-        mi_id: 0,
-        host_id: 0,
-        nombre_sala: String::new(),
-        pin_sala: String::new(),
-        host_steam_id: None,
-        pendientes: HashMap::new(),
-        participantes: HashMap::new(),
-        siguiente_id: 2,
-        bloqueados: HashSet::new(),
-        codigo_objetivo: None,
-        unirse_desde: None,
-        saludo_enviado: None,
-        pin_intento: String::new(),
-        mi_nombre: String::new(),
-        enlace_host: EnlaceVista::default(),
-        ping_host_pendiente: None,
-        roster_inicial: false,
-        muteado: false,
-        ensordecido: false,
-        muteado_previo: false,
-        nonce: 0,
-        ultimo_ping: Instant::now(),
-        aviso_hasta: None,
-        sucio: true,
-        ultima_publicacion: Instant::now() - REFRESH_INTERVAL,
-        apagar: false,
-    };
-
-    let _ = std::thread::Builder::new()
-        .name("vozlink-nucleo".to_string())
-        .spawn(move || nucleo.ejecutar());
-
-    CoreHandle {
-        cmd_tx,
-        view,
-        audio,
-    }
-}
-
-// ============================================================================
-// Texto y utilidades
-// ============================================================================
-
-/// Limpia un apodo y lo deja dentro del límite de bytes del protocolo.
-pub fn limpiar_nombre(texto: &str, por_defecto: &str) -> String {
-    let mut limpio = protocol::limpiar_texto(texto, 24, por_defecto);
-    while limpio.len() > MAX_NAME_BYTES {
-        limpio.pop();
-    }
-    let limpio = limpio.trim().to_string();
-    if limpio.is_empty() {
-        por_defecto.to_string()
-    } else {
-        limpio
-    }
-}
-
-fn limpiar_sala(texto: &str) -> String {
-    let mut limpio = protocol::limpiar_texto(texto, 40, "Sala de VozLink");
-    while limpio.len() > MAX_ROOM_NAME_BYTES {
-        limpio.pop();
-    }
-    let limpio = limpio.trim().to_string();
-    if limpio.is_empty() {
-        "Sala de VozLink".to_string()
-    } else {
-        limpio
-    }
-}
-
-/// Un PIN son sólo dígitos; si el usuario escribe otra cosa se ignora.
-fn limpiar_pin(texto: &str) -> String {
-    texto
-        .chars()
-        .filter(|c| c.is_ascii_digit())
-        .take(MAX_PIN_BYTES.min(12))
-        .collect()
-}
-
-fn motivo_recortado(texto: &str) -> String {
-    let mut limpio: String = texto
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(120)
-        .collect();
-    while limpio.len() > MAX_REASON_BYTES.min(150) {
-        limpio.pop();
-    }
-    if limpio.is_empty() {
-        "Sin motivo".to_string()
-    } else {
-        limpio
-    }
-}
-
-fn describir_ruta(relay: bool) -> &'static str {
-    if relay {
-        "relay SDR"
-    } else {
-        "ruta directa"
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limpiar_nombre_respeta_bytes_y_quita_controles() {
-        assert_eq!(limpiar_nombre("  Ana   María\n", "Invitado"), "Ana María");
-        assert_eq!(limpiar_nombre("   \t", "Invitado"), "Invitado");
-        let largo = "ñ".repeat(40);
-        let limpio = limpiar_nombre(&largo, "Invitado");
-        assert!(limpio.len() <= MAX_NAME_BYTES);
-        assert!(!limpio.is_empty());
-        let emoji = "🎧".repeat(20);
-        let limpio = limpiar_nombre(&emoji, "Invitado");
-        assert!(limpio.len() <= MAX_NAME_BYTES);
-    }
-
-    #[test]
-    fn pin_solo_digitos_y_limitado() {
-        assert_eq!(limpiar_pin(" 12ab34 "), "1234");
-        assert_eq!(limpiar_pin("1234567890123456"), "123456789012");
-        assert_eq!(limpiar_pin("nada"), "");
-    }
-
-    #[test]
-    fn motivo_recortado_cabe_en_el_protocolo() {
-        let largo = "x".repeat(500);
-        let m = motivo_recortado(&largo);
-        assert!(m.len() <= MAX_REASON_BYTES);
-        assert_eq!(motivo_recortado(""), "Sin motivo");
-    }
-
-    #[test]
-    fn la_vista_inicial_esta_en_el_lobby() {
-        let v = AppView::inicial();
-        assert_eq!(v.fase, Fase::Lobby);
-        assert_eq!(v.steam, SteamUi::Starting);
-        assert!(v.participantes.is_empty());
-    }
-}
+mod pruebas;

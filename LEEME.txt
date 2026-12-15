@@ -12,9 +12,9 @@ Contenido de esta carpeta
 
 Requisitos
   - Windows 10/11 de 64 bits.
-  - Steam instalado en el equipo (las DLL de arriba se copiaron de ahí).
-    No hace falta cuenta de Steam, ni iniciar sesión, ni abrir Steam.
   - Micrófono y altavoces o auriculares.
+  - Las DLL de Steam ya vienen en esta carpeta. No hace falta tener Steam
+    instalado, ni una cuenta de Steam, ni abrirlo.
 
 Cómo se usa
   1. Ejecuta vozlink.exe (doble clic).
@@ -34,6 +34,7 @@ Cómo se usa
   5. En la sala:
        - Botones de la barra inferior: silenciar micrófono y silenciar audio
          (la sordera también silencia tu micro).
+       - Cerrar la sala, expulsar o bloquear pide confirmación antes de hacerlo.
        - "Participantes": quién habla (anillo verde), volumen por persona y,
          si eres el anfitrión, "Expulsar" y "Bloquear".
        - "Audio": micrófono, altavoz, ganancia, puerta de ruido y volumen.
@@ -46,5 +47,6 @@ Notas
     desconecta, la sala se cierra.
   - Cada vez que se abre VozLink se obtiene un SteamID anónimo nuevo. El
     bloqueo de un invitado dura mientras el anfitrión no cierre VozLink.
-  - Los ajustes (apodo, dispositivos, volúmenes, PIN) no se guardan al
-    cerrar la aplicación.
+  - Se guardan el apodo, nombre de sala, dispositivos, ganancia, puerta de
+    ruido, volumen general y preferencias de vista. El PIN, el código de
+    sala, los bloqueos y el volumen por persona no se guardan.

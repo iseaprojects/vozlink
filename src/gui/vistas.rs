@@ -1,612 +1,9 @@
-//! Ventana de VozLink, dibujada con `egui` a través de `eframe`.
-//!
-//! La ventana es oscura, de estilo Discord: cabecera, contenido central con
-//! scroll, barra de controles de voz y un panel de registro redimensionable.
-//! Este módulo vive en el hilo principal y **sólo pinta**: lee `AppView` y
-//! `AudioShared` y manda `CoreCmd` al hilo del núcleo.
-//!
-//! En Windows se pide además la barra de título oscura (`DwmSetWindowAttribute`)
-//! para que el marco no desentone con el fondo.
+//! Vistas de la interfaz: cabecera, lobby, sala y confirmaciones.
 
-use std::sync::{Mutex, MutexGuard};
-use std::time::{Duration, Instant};
-
-use eframe::egui::{
-    self, pos2, vec2, Align, Align2, Color32, CornerRadius, FontFamily, FontId, Frame, Layout,
-    Margin, RichText, Sense, Stroke,
-};
-#[cfg(windows)]
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
-
-use crate::audio::{
-    AudioShared, GATE_DB_MAX, GATE_DB_MIN, MIC_GAIN_MAX_DB, MIC_GAIN_MIN_DB, VOLUME_MAX,
-};
-use crate::core::{
-    spawn, AppView, Aviso, CoreCmd, CoreHandle, Fase, LineaRegistro, Nivel, ParticipanteVista, Rol,
-    SteamUi,
-};
-
-const VERSION: &str = env!("CARGO_PKG_VERSION");
-/// Margen exterior de la columna central.
-const MARGEN: f32 = 20.0;
-/// Ancho máximo de la columna central.
-const ANCHO_MAX: f32 = 1080.0;
-/// Cada cuánto se repinta aunque no pase nada (medidores, avisos, spinner).
-const REPINTADO: Duration = Duration::from_millis(80);
-
-fn bloquear<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// Tipografía proporcional seminegrita simulada con el mismo tamaño: egui
-/// sintetiza el grosor al usar el color y el tamaño; aquí sólo fijamos la
-/// familia para no depender de fuentes externas.
-fn fuerte(tam: f32) -> FontId {
-    FontId::new(tam, FontFamily::Proportional)
-}
-
-fn mono(tam: f32) -> FontId {
-    FontId::new(tam, FontFamily::Monospace)
-}
-
-// ============================================================================
-// Paleta y estilos
-// ============================================================================
-
-#[derive(Clone)]
-struct Paleta {
-    fondo: Color32,
-    barra: Color32,
-    tarjeta: Color32,
-    borde: Color32,
-    texto: Color32,
-    tenue: Color32,
-    log: Color32,
-    acento: Color32,
-    acento_fuerte: Color32,
-    acento_texto: Color32,
-    acento_suave: Color32,
-    ok: Color32,
-    ok_suave: Color32,
-    error: Color32,
-    error_fuerte: Color32,
-    error_suave: Color32,
-    aviso: Color32,
-    aviso_suave: Color32,
-    relay: Color32,
-    campo: Color32,
-    apagado: Color32,
-    control: Color32,
-    sombra: egui::epaint::Shadow,
-}
-
-impl Paleta {
-    fn oscura() -> Self {
-        Self {
-            fondo: Color32::from_rgb(0x0D, 0x0F, 0x14),
-            barra: Color32::from_rgb(0x11, 0x14, 0x1A),
-            tarjeta: Color32::from_rgb(0x17, 0x1B, 0x22),
-            borde: Color32::from_rgb(0x2A, 0x30, 0x3B),
-            texto: Color32::from_rgb(0xEC, 0xEF, 0xF4),
-            tenue: Color32::from_rgb(0x98, 0xA2, 0xB3),
-            log: Color32::from_rgb(0xC3, 0xCA, 0xD5),
-            acento: Color32::from_rgb(0x58, 0x65, 0xF2),
-            acento_fuerte: Color32::from_rgb(0x47, 0x52, 0xC4),
-            acento_texto: Color32::from_rgb(0xFF, 0xFF, 0xFF),
-            acento_suave: Color32::from_rgb(0x1F, 0x25, 0x47),
-            ok: Color32::from_rgb(0x3D, 0xD6, 0x8C),
-            ok_suave: Color32::from_rgb(0x12, 0x29, 0x1F),
-            error: Color32::from_rgb(0xF2, 0x6D, 0x6D),
-            error_fuerte: Color32::from_rgb(0xC6, 0x3B, 0x3F),
-            error_suave: Color32::from_rgb(0x2C, 0x16, 0x18),
-            aviso: Color32::from_rgb(0xF0, 0xB2, 0x32),
-            aviso_suave: Color32::from_rgb(0x2A, 0x22, 0x11),
-            relay: Color32::from_rgb(0x6C, 0xB6, 0xF2),
-            campo: Color32::from_rgb(0x0F, 0x12, 0x18),
-            apagado: Color32::from_rgb(0x1A, 0x1F, 0x27),
-            control: Color32::from_rgb(0x1C, 0x22, 0x2B),
-            sombra: egui::epaint::Shadow {
-                offset: [0, 2],
-                blur: 8,
-                spread: 0,
-                color: Color32::from_black_alpha(100),
-            },
-        }
-    }
-
-    fn visuals(&self) -> egui::Visuals {
-        let mut v = egui::Visuals::dark();
-        v.panel_fill = self.fondo;
-        v.window_fill = self.fondo;
-        v.extreme_bg_color = self.campo;
-        v.faint_bg_color = self.apagado;
-        v.hyperlink_color = self.acento;
-        v.window_shadow = self.sombra;
-        v.popup_shadow = self.sombra;
-        v.override_text_color = None;
-
-        let w = &mut v.widgets;
-        w.noninteractive.bg_fill = self.tarjeta;
-        w.noninteractive.weak_bg_fill = self.tarjeta;
-        w.noninteractive.bg_stroke = Stroke::new(1.0, self.borde);
-        w.noninteractive.fg_stroke = Stroke::new(1.0, self.texto);
-        w.noninteractive.corner_radius = CornerRadius::same(7);
-
-        w.inactive.bg_fill = self.control;
-        w.inactive.weak_bg_fill = self.control;
-        w.inactive.bg_stroke = Stroke::new(1.0, self.borde);
-        w.inactive.fg_stroke = Stroke::new(1.0, self.texto);
-        w.inactive.corner_radius = CornerRadius::same(7);
-
-        w.hovered.bg_fill = self.acento_suave;
-        w.hovered.weak_bg_fill = self.acento_suave;
-        w.hovered.bg_stroke = Stroke::new(1.0, self.acento);
-        w.hovered.fg_stroke = Stroke::new(1.0, self.texto);
-        w.hovered.corner_radius = CornerRadius::same(7);
-
-        w.active.bg_fill = self.acento_suave;
-        w.active.weak_bg_fill = self.acento_suave;
-        w.active.bg_stroke = Stroke::new(1.0, self.acento);
-        w.active.fg_stroke = Stroke::new(1.0, self.texto);
-        w.active.corner_radius = CornerRadius::same(7);
-
-        v.selection.bg_fill = self.acento_suave;
-        v.selection.stroke = Stroke::new(1.0, self.acento);
-
-        v
-    }
-}
-
-fn paleta() -> Paleta {
-    Paleta::oscura()
-}
-
-fn ajustar_estilo(estilo: &mut egui::Style) {
-    estilo.text_styles.insert(
-        egui::TextStyle::Heading,
-        FontId::new(24.0, FontFamily::Proportional),
-    );
-    estilo.text_styles.insert(
-        egui::TextStyle::Body,
-        FontId::new(13.5, FontFamily::Proportional),
-    );
-    estilo.text_styles.insert(
-        egui::TextStyle::Button,
-        FontId::new(13.5, FontFamily::Proportional),
-    );
-    estilo.text_styles.insert(
-        egui::TextStyle::Monospace,
-        FontId::new(12.5, FontFamily::Monospace),
-    );
-    estilo.text_styles.insert(
-        egui::TextStyle::Small,
-        FontId::new(11.5, FontFamily::Proportional),
-    );
-    estilo.spacing.item_spacing = vec2(12.0, 8.0);
-    estilo.spacing.button_padding = vec2(14.0, 7.0);
-    estilo.spacing.scroll = egui::style::ScrollStyle::solid();
-}
-
-/// Deja preparados los estilos de egui con la paleta oscura de VozLink.
-pub fn aplicar_estilos(ctx: &egui::Context) {
-    let paleta = paleta();
-    let mut estilo = (*ctx.style_of(egui::Theme::Dark)).clone();
-    ajustar_estilo(&mut estilo);
-    estilo.visuals = paleta.visuals();
-    ctx.set_style_of(egui::Theme::Dark, estilo);
-
-    let mut claro = (*ctx.style_of(egui::Theme::Light)).clone();
-    ajustar_estilo(&mut claro);
-    claro.visuals = egui::Visuals::light();
-    ctx.set_style_of(egui::Theme::Light, claro);
-}
-
-/// Pide a Windows que pinte la barra de título en oscuro.
-#[cfg(windows)]
-fn titulo_oscuro(hwnd: isize) {
-    extern "system" {
-        fn DwmSetWindowAttribute(
-            hwnd: isize,
-            atributo: u32,
-            valor: *const core::ffi::c_void,
-            tam: u32,
-        ) -> i32;
-    }
-
-    const MODO_OSCURO: u32 = 20;
-    const MODO_OSCURO_ANTIGUO: u32 = 19;
-
-    let valor: i32 = 1;
-    let puntero = std::ptr::addr_of!(valor).cast();
-
-    // SAFETY: `hwnd` es la ventana viva de eframe y `puntero` apunta a un
-    // `i32` local que dura toda la llamada.
-    unsafe {
-        if DwmSetWindowAttribute(hwnd, MODO_OSCURO, puntero, 4) != 0 {
-            let _ = DwmSetWindowAttribute(hwnd, MODO_OSCURO_ANTIGUO, puntero, 4);
-        }
-    }
-}
-
-// ============================================================================
-// Piezas de interfaz
-// ============================================================================
-
-/// Tarjeta con borde fino y sombra suave.
-fn tarjeta(ui: &mut egui::Ui, p: &Paleta, contenido: impl FnOnce(&mut egui::Ui)) {
-    Frame::default()
-        .fill(p.tarjeta)
-        .stroke(Stroke::new(1.0, p.borde))
-        .corner_radius(CornerRadius::same(10))
-        .inner_margin(Margin::same(16))
-        .shadow(p.sombra)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.spacing_mut().item_spacing.y = 7.0;
-            contenido(ui);
-        });
-}
-
-/// Título, ayuda y separador de una sección dentro de una tarjeta.
-fn seccion(ui: &mut egui::Ui, p: &Paleta, titulo: &str, ayuda: &str) {
-    ui.label(
-        RichText::new(titulo)
-            .font(fuerte(15.5))
-            .size(15.5)
-            .color(p.texto),
-    );
-    if !ayuda.is_empty() {
-        ui.add_space(1.0);
-        ui.label(RichText::new(ayuda).size(12.0).color(p.tenue));
-    }
-    ui.add_space(4.0);
-    divisor(ui, p);
-    ui.add_space(4.0);
-}
-
-/// Separador de 1 px.
-fn divisor(ui: &mut egui::Ui, p: &Paleta) {
-    let (linea, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
-    ui.painter().rect_filled(linea, 0.0, p.borde);
-}
-
-fn etiqueta_campo(ui: &mut egui::Ui, p: &Paleta, texto: &str) {
-    ui.label(
-        RichText::new(texto)
-            .size(11.5)
-            .color(p.tenue)
-            .font(fuerte(11.5)),
-    );
-}
-
-fn campo_texto(ui: &mut egui::Ui, valor: &mut String, pista: &str) -> egui::Response {
-    ui.add(
-        egui::TextEdit::singleline(valor)
-            .hint_text(
-                RichText::new(pista)
-                    .size(13.0)
-                    .color(Color32::from_rgb(0x5E, 0x68, 0x79)),
-            )
-            .desired_width(f32::INFINITY),
-    )
-}
-
-/// Botón secundario: usa los colores del tema.
-fn boton_secundario(ui: &mut egui::Ui, texto: &str) -> bool {
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        widgets.inactive.corner_radius = CornerRadius::same(6);
-        widgets.hovered.corner_radius = CornerRadius::same(6);
-        widgets.active.corner_radius = CornerRadius::same(6);
-        ui.add(egui::Button::new(RichText::new(texto).size(12.0)))
-    })
-    .inner
-    .clicked()
-}
-
-/// Botón secundario con un color de texto concreto (para acciones suaves).
-fn boton_secundario_color(ui: &mut egui::Ui, color: Color32, texto: &str) -> bool {
-    ui.scope(|ui| {
-        let widgets = &mut ui.style_mut().visuals.widgets;
-        for estado in [
-            &mut widgets.inactive,
-            &mut widgets.hovered,
-            &mut widgets.active,
-        ] {
-            estado.fg_stroke = Stroke::new(1.0, color);
-            estado.corner_radius = CornerRadius::same(6);
-        }
-        ui.add(egui::Button::new(
-            RichText::new(texto).size(12.0).color(color),
-        ))
-    })
-    .inner
-    .clicked()
-}
-
-/// Botón principal: relleno de acento y texto claro; gris cuando está deshabilitado.
-fn boton_principal(
-    ui: &mut egui::Ui,
-    p: &Paleta,
-    texto: &str,
-    habilitado: bool,
-    ancho: f32,
-) -> bool {
-    let tamano = vec2(ancho, 36.0);
-    if habilitado {
-        ui.scope(|ui| {
-            let widgets = &mut ui.style_mut().visuals.widgets;
-            for (estado, relleno) in [
-                (&mut widgets.inactive, p.acento),
-                (&mut widgets.hovered, p.acento_fuerte),
-                (&mut widgets.active, p.acento_fuerte),
-            ] {
-                estado.bg_fill = relleno;
-                estado.weak_bg_fill = relleno;
-                estado.bg_stroke = Stroke::NONE;
-                estado.fg_stroke = Stroke::new(1.0, p.acento_texto);
-                estado.corner_radius = CornerRadius::same(8);
-            }
-            ui.add(
-                egui::Button::new(RichText::new(texto).size(13.5).color(p.acento_texto))
-                    .min_size(tamano),
-            )
-        })
-        .inner
-        .clicked()
-    } else {
-        ui.add(
-            egui::Button::new(RichText::new(texto).size(13.5).color(p.tenue))
-                .fill(p.apagado)
-                .stroke(Stroke::new(1.0, p.borde))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(tamano),
-        )
-        .clicked()
-    }
-}
-
-/// Botón de acción destructiva (salir, cerrar sala, cancelar).
-fn boton_peligro(ui: &mut egui::Ui, p: &Paleta, texto: &str, habilitado: bool, ancho: f32) -> bool {
-    let tamano = vec2(ancho, 36.0);
-    if habilitado {
-        ui.scope(|ui| {
-            let widgets = &mut ui.style_mut().visuals.widgets;
-            for (estado, relleno) in [
-                (&mut widgets.inactive, p.error_fuerte),
-                (&mut widgets.hovered, Color32::from_rgb(0xA8, 0x2F, 0x33)),
-                (&mut widgets.active, Color32::from_rgb(0xA8, 0x2F, 0x33)),
-            ] {
-                estado.bg_fill = relleno;
-                estado.weak_bg_fill = relleno;
-                estado.bg_stroke = Stroke::NONE;
-                estado.fg_stroke = Stroke::new(1.0, p.acento_texto);
-                estado.corner_radius = CornerRadius::same(8);
-            }
-            ui.add(
-                egui::Button::new(RichText::new(texto).size(13.0).color(p.acento_texto))
-                    .min_size(tamano),
-            )
-        })
-        .inner
-        .clicked()
-    } else {
-        false
-    }
-}
-
-/// Etiqueta redondeada de estado (badges).
-fn insignia(ui: &mut egui::Ui, p: &Paleta, texto: &str, color: Color32, fondo: Color32) {
-    let _ = p;
-    Frame::default()
-        .fill(fondo)
-        .corner_radius(CornerRadius::same(20))
-        .inner_margin(Margin::symmetric(8, 2))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(texto)
-                    .size(10.5)
-                    .color(color)
-                    .font(fuerte(10.5)),
-            );
-        });
-}
-
-/// Fila "etiqueta a la izquierda, valor a la derecha".
-fn fila_dato(ui: &mut egui::Ui, p: &Paleta, etiqueta: &str, valor: &str) {
-    ui.horizontal(|ui| {
-        ui.label(RichText::new(etiqueta).size(12.0).color(p.tenue));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.add(egui::Label::new(RichText::new(valor).size(12.0).color(p.texto)).truncate());
-        });
-    });
-}
-
-/// Recorta un texto largo a `max` caracteres visibles.
-fn recortar(texto: &str, max: usize) -> String {
-    let mut salida: String = texto.chars().take(max).collect();
-    if texto.chars().count() > max {
-        salida.push('…');
-    }
-    salida
-}
-
-/// Color estable derivado del nombre, para el avatar.
-fn color_avatar(nombre: &str, p: &Paleta) -> Color32 {
-    const COLORES: [Color32; 8] = [
-        Color32::from_rgb(0x58, 0x65, 0xF2),
-        Color32::from_rgb(0x2E, 0x9E, 0x6E),
-        Color32::from_rgb(0xD1, 0x7B, 0x2A),
-        Color32::from_rgb(0x8E, 0x54, 0xC9),
-        Color32::from_rgb(0x1E, 0x9E, 0xA8),
-        Color32::from_rgb(0xC8, 0x4B, 0x7A),
-        Color32::from_rgb(0x3B, 0x82, 0xD6),
-        Color32::from_rgb(0xA8, 0x8A, 0x2E),
-    ];
-    let mut hash: u32 = 2_166_136_261;
-    for b in nombre.as_bytes() {
-        hash ^= u32::from(*b);
-        hash = hash.wrapping_mul(16_777_619);
-    }
-    let _ = p;
-    COLORES[(hash as usize) % COLORES.len()]
-}
-
-fn iniciales(nombre: &str) -> String {
-    let mut partes = nombre.split_whitespace();
-    let primera = partes.next().and_then(|s| s.chars().next());
-    let segunda = partes.next().and_then(|s| s.chars().next());
-    match (primera, segunda) {
-        (Some(a), Some(b)) => {
-            let mut s = String::new();
-            s.extend(a.to_uppercase());
-            s.extend(b.to_uppercase());
-            s
-        }
-        (Some(a), None) => a.to_uppercase().collect(),
-        _ => "?".to_string(),
-    }
-}
-
-/// Avatar circular con anillo verde cuando la persona está hablando.
-fn avatar(ui: &mut egui::Ui, p: &Paleta, nombre: &str, hablando: bool, tam: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(tam, tam), Sense::hover());
-    let centro = rect.center();
-    let radio = tam * 0.5;
-    let painter = ui.painter();
-    if hablando {
-        painter.circle_stroke(centro, radio - 1.0, Stroke::new(2.5, p.ok));
-        painter.circle_filled(centro, radio - 4.0, color_avatar(nombre, p));
-    } else {
-        painter.circle_filled(centro, radio - 2.0, color_avatar(nombre, p));
-    }
-    painter.text(
-        centro,
-        Align2::CENTER_CENTER,
-        iniciales(nombre),
-        fuerte((tam * 0.36).max(11.0)),
-        Color32::WHITE,
-    );
-}
-
-/// Medidor de nivel de entrada con marca del umbral de la puerta de ruido.
-#[allow(clippy::too_many_arguments)]
-fn medidor_nivel(
-    ui: &mut egui::Ui,
-    p: &Paleta,
-    ancho: f32,
-    alto: f32,
-    nivel: f32,
-    umbral: f32,
-    abierto: bool,
-    silenciado: bool,
-) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ancho, alto), Sense::hover());
-    let radio = CornerRadius::same((alto * 0.5).min(6.0) as u8);
-    let painter = ui.painter();
-    painter.rect_filled(rect, radio, p.campo);
-    let nivel = nivel.clamp(0.0, 1.0);
-    if !silenciado && nivel > 0.005 {
-        let relleno = egui::Rect::from_min_size(
-            rect.min + vec2(1.0, 1.0),
-            vec2((rect.width() - 2.0) * nivel, rect.height() - 2.0),
-        );
-        let color = if abierto {
-            if nivel > 0.85 {
-                p.error
-            } else if nivel > 0.65 {
-                p.aviso
-            } else {
-                p.ok
-            }
-        } else {
-            p.tenue
-        };
-        painter.rect_filled(relleno, radio, color);
-    }
-    let x = rect.left() + 1.0 + (rect.width() - 2.0) * umbral.clamp(0.0, 1.0);
-    painter.line_segment(
-        [pos2(x, rect.top() - 2.0), pos2(x, rect.bottom() + 2.0)],
-        Stroke::new(2.0, if abierto { p.ok } else { p.aviso }),
-    );
-    painter.rect_stroke(
-        rect,
-        radio,
-        Stroke::new(1.0, p.borde),
-        egui::StrokeKind::Inside,
-    );
-}
-
-// ============================================================================
-// Aplicación
-// ============================================================================
-
-pub struct VozLinkApp {
-    core: CoreHandle,
-    apodo: String,
-    sala_nombre: String,
-    pin_crear: String,
-    codigo_unir: String,
-    pin_unir: String,
-    forzar_relay: bool,
-    mostrar_registro: bool,
-    /// Último texto copiado y cuándo, para el "¡Copiado!" del botón.
-    copiado: Option<(String, Instant)>,
-    #[cfg_attr(not(windows), allow(dead_code))]
-    hwnd: isize,
-    apagado_enviado: bool,
-}
+use super::estilos::*;
+use super::*;
 
 impl VozLinkApp {
-    pub fn new(ctx: egui::Context) -> Self {
-        let core = spawn(ctx);
-        let apodo = std::env::var("USERNAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Invitado".to_string());
-        Self {
-            core,
-            apodo: recortar(apodo.trim(), 24),
-            sala_nombre: String::new(),
-            pin_crear: String::new(),
-            codigo_unir: String::new(),
-            pin_unir: String::new(),
-            forzar_relay: false,
-            mostrar_registro: true,
-            copiado: None,
-            hwnd: 0,
-            apagado_enviado: false,
-        }
-    }
-
-    fn apodo_efectivo(&self) -> String {
-        let limpio = self.apodo.trim();
-        if limpio.is_empty() {
-            "Invitado".to_string()
-        } else {
-            limpio.to_string()
-        }
-    }
-
-    fn copiar(&mut self, ctx: &egui::Context, texto: &str) {
-        ctx.copy_text(texto.to_string());
-        self.copiado = Some((texto.to_string(), Instant::now()));
-    }
-
-    fn boton_copiar(&mut self, ui: &mut egui::Ui, texto: &str) -> bool {
-        let reciente = self.copiado.as_ref().is_some_and(|(t, cuando)| {
-            t == texto && cuando.elapsed() < Duration::from_millis(1600)
-        });
-        let etiqueta = if reciente { "¡Copiado!" } else { "Copiar" };
-        if boton_secundario(ui, etiqueta) {
-            let ctx = ui.ctx().clone();
-            self.copiar(&ctx, texto);
-            true
-        } else {
-            false
-        }
-    }
-
     // --- Cabecera -------------------------------------------------------------
 
     fn cabecera(&mut self, ui: &mut egui::Ui, p: &Paleta, view: &AppView) {
@@ -788,23 +185,38 @@ impl VozLinkApp {
         );
         ui.add_space(14.0);
 
-        ui.columns(2, |cols| {
-            let (izq, der) = cols.split_at_mut(1);
-            let izq = &mut izq[0];
-            let der = &mut der[0];
+        // En ventanas estrechas las tarjetas se apilan en una sola columna.
+        if ui.available_width() < ANCHO_COLUMNAS {
+            self.tarjeta_apodo(ui, p);
+            ui.add_space(4.0);
+            self.tarjeta_crear_sala(ui, p, view);
+            ui.add_space(4.0);
+            self.tarjeta_unirse(ui, p, view);
+            ui.add_space(4.0);
+            self.tarjeta_steam(ui, p, view);
+            ui.add_space(4.0);
+            self.tarjeta_audio(ui, p, audio);
+            ui.add_space(4.0);
+            tarjeta_consejos(ui, p);
+        } else {
+            ui.columns(2, |cols| {
+                let (izq, der) = cols.split_at_mut(1);
+                let izq = &mut izq[0];
+                let der = &mut der[0];
 
-            self.tarjeta_apodo(izq, p);
-            izq.add_space(4.0);
-            self.tarjeta_crear_sala(izq, p, view);
-            izq.add_space(4.0);
-            self.tarjeta_unirse(izq, p, view);
+                self.tarjeta_apodo(izq, p);
+                izq.add_space(4.0);
+                self.tarjeta_crear_sala(izq, p, view);
+                izq.add_space(4.0);
+                self.tarjeta_unirse(izq, p, view);
 
-            self.tarjeta_steam(der, p, view);
-            der.add_space(4.0);
-            self.tarjeta_audio(der, p, audio);
-            der.add_space(4.0);
-            tarjeta_consejos(der, p);
-        });
+                self.tarjeta_steam(der, p, view);
+                der.add_space(4.0);
+                self.tarjeta_audio(der, p, audio);
+                der.add_space(4.0);
+                tarjeta_consejos(der, p);
+            });
+        }
     }
 
     fn tarjeta_apodo(&mut self, ui: &mut egui::Ui, p: &Paleta) {
@@ -961,7 +373,7 @@ impl VozLinkApp {
                 ui.label(RichText::new(motivo).size(12.5).color(p.error));
                 ui.label(
                         RichText::new(
-                            "Comprueba que steam_api64.dll, steamclient64.dll, tier0_s64.dll y vstdlib_s64.dll estén junto a vozlink.exe, y que Steam esté instalado y abierto. El registro inferior tiene el detalle.",
+                            "Comprueba que steam_api64.dll, steamclient64.dll, tier0_s64.dll y vstdlib_s64.dll estén junto a vozlink.exe. El registro inferior tiene el detalle.",
                         )
                         .size(11.5)
                         .color(p.tenue),
@@ -1261,19 +673,31 @@ impl VozLinkApp {
         ui.add_space(6.0);
         self.tarjeta_participantes(ui, p, view, audio);
         ui.add_space(6.0);
-        ui.columns(2, |cols| {
-            let (izq, der) = cols.split_at_mut(1);
-            let izq = &mut izq[0];
-            let der = &mut der[0];
-            self.tarjeta_audio(izq, p, audio);
-            self.tarjeta_conexion(der, p, view);
-            der.add_space(4.0);
-            self.tarjeta_sesion(der, p, view, audio);
+        if ui.available_width() < ANCHO_COLUMNAS {
+            self.tarjeta_audio(ui, p, audio);
+            ui.add_space(6.0);
+            self.tarjeta_conexion(ui, p, view);
+            ui.add_space(4.0);
+            self.tarjeta_sesion(ui, p, view, audio);
             if view.rol == Some(Rol::Anfitrion) && !view.bloqueados.is_empty() {
-                der.add_space(4.0);
-                self.tarjeta_bloqueados(der, p, view);
+                ui.add_space(4.0);
+                self.tarjeta_bloqueados(ui, p, view);
             }
-        });
+        } else {
+            ui.columns(2, |cols| {
+                let (izq, der) = cols.split_at_mut(1);
+                let izq = &mut izq[0];
+                let der = &mut der[0];
+                self.tarjeta_audio(izq, p, audio);
+                self.tarjeta_conexion(der, p, view);
+                der.add_space(4.0);
+                self.tarjeta_sesion(der, p, view, audio);
+                if view.rol == Some(Rol::Anfitrion) && !view.bloqueados.is_empty() {
+                    der.add_space(4.0);
+                    self.tarjeta_bloqueados(der, p, view);
+                }
+            });
+        }
     }
 
     fn cabecera_sala(&mut self, ui: &mut egui::Ui, p: &Paleta, view: &AppView) {
@@ -1324,7 +748,11 @@ impl VozLinkApp {
                         "Salir de la sala"
                     };
                     if boton_peligro(ui, p, etiqueta, true, 150.0) {
-                        self.core.enviar(CoreCmd::SalirDeSala);
+                        if es_anfitrion {
+                            self.confirmacion = Some(Confirmacion::CerrarSala);
+                        } else {
+                            self.core.enviar(CoreCmd::SalirDeSala);
+                        }
                     }
                 });
             });
@@ -1448,10 +876,16 @@ impl VozLinkApp {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if es_anfitrion_local && !parte.es_yo && !parte.es_anfitrion {
                             if boton_secundario_color(ui, p.error, "Bloquear") {
-                                self.core.enviar(CoreCmd::Bloquear { id: parte.id });
+                                self.confirmacion = Some(Confirmacion::Bloquear {
+                                    id: parte.id,
+                                    nombre: parte.nombre.clone(),
+                                });
                             }
                             if boton_secundario(ui, "Expulsar") {
-                                self.core.enviar(CoreCmd::Expulsar { id: parte.id });
+                                self.confirmacion = Some(Confirmacion::Expulsar {
+                                    id: parte.id,
+                                    nombre: parte.nombre.clone(),
+                                });
                             }
                         }
                         if !parte.es_yo {
@@ -1881,6 +1315,84 @@ impl VozLinkApp {
             Stroke::new(1.0, p.borde),
         );
     }
+
+    // --- Confirmaciones -------------------------------------------------------
+
+    fn mostrar_confirmacion(&mut self, ctx: &egui::Context, view: &AppView, p: &Paleta) {
+        if view.fase != Fase::EnSala {
+            self.confirmacion = None;
+            return;
+        }
+        let Some(confirmacion) = self.confirmacion.take() else {
+            return;
+        };
+
+        let (titulo, mensaje, etiqueta) = match &confirmacion {
+            Confirmacion::CerrarSala => (
+                "¿Cerrar la sala?".to_string(),
+                "Se desconectará a todos los participantes y la sala dejará de existir para todos."
+                    .to_string(),
+                "Cerrar sala",
+            ),
+            Confirmacion::Expulsar { nombre, .. } => (
+                format!("¿Expulsar a {nombre}?"),
+                "Saldrá de la sala ahora mismo. Podrá volver a entrar con el código y el PIN."
+                    .to_string(),
+                "Expulsar",
+            ),
+            Confirmacion::Bloquear { nombre, .. } => (
+                format!("¿Bloquear a {nombre}?"),
+                "Se le expulsará y no podrá volver a entrar mientras VozLink siga abierto en este equipo."
+                    .to_string(),
+                "Bloquear",
+            ),
+        };
+        let mut confirmada = false;
+        let mut cancelada = false;
+
+        let modal = egui::Modal::new(egui::Id::unique("vozlink-confirmacion"))
+            .frame(
+                Frame::default()
+                    .fill(p.tarjeta)
+                    .stroke(Stroke::new(1.0, p.borde))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(20)),
+            )
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.label(
+                    RichText::new(&titulo)
+                        .font(fuerte(17.0))
+                        .size(17.0)
+                        .color(p.texto),
+                );
+                ui.add_space(6.0);
+                ui.label(RichText::new(&mensaje).size(12.5).color(p.tenue));
+                ui.add_space(14.0);
+                ui.horizontal(|ui| {
+                    if boton_peligro(ui, p, etiqueta, true, 138.0) {
+                        confirmada = true;
+                    }
+                    if boton_secundario(ui, "Cancelar") {
+                        cancelada = true;
+                    }
+                });
+            });
+
+        if modal.should_close() {
+            cancelada = true;
+        }
+
+        if confirmada {
+            match confirmacion {
+                Confirmacion::CerrarSala => self.core.enviar(CoreCmd::SalirDeSala),
+                Confirmacion::Expulsar { id, .. } => self.core.enviar(CoreCmd::Expulsar { id }),
+                Confirmacion::Bloquear { id, .. } => self.core.enviar(CoreCmd::Bloquear { id }),
+            }
+        } else if !cancelada {
+            self.confirmacion = Some(confirmacion);
+        }
+    }
 }
 
 fn texto_telemetria(parte: &ParticipanteVista, view: &AppView) -> String {
@@ -1950,16 +1462,26 @@ fn tarjeta_consejos(ui: &mut egui::Ui, p: &Paleta) {
     });
 }
 
-/// Comprueba si un registro tiene líneas de error (para pruebas de la UI).
-#[allow(dead_code)]
-fn hay_error(registro: &[LineaRegistro]) -> bool {
-    registro.iter().any(|l| l.nivel == Nivel::Error)
-}
-
 impl eframe::App for VozLinkApp {
     fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
         let [r, g, b, _] = paleta().fondo.to_normalized_gamma_f32();
         [r, g, b, 1.0]
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let audio = self.core.audio.shared();
+        let prefs = Preferencias {
+            apodo: self.apodo.clone(),
+            sala_nombre: self.sala_nombre.clone(),
+            forzar_relay: self.forzar_relay,
+            mostrar_registro: self.mostrar_registro,
+            volumen_general: Some(audio.master_volume),
+            ganancia_micro_db: Some(20.0 * audio.mic_gain.max(1e-4).log10()),
+            puerta_ruido_db: Some(20.0 * audio.gate_threshold.max(1e-5).log10()),
+            microfono: audio.input_selected.clone(),
+            altavoz: audio.output_selected.clone(),
+        };
+        eframe::set_value(storage, CLAVE_PREFERENCIAS, &prefs);
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, marco: &mut eframe::Frame) {
@@ -2016,46 +1538,11 @@ impl eframe::App for VozLinkApp {
                 });
         });
 
+        let ctx = ui.ctx().clone();
+        self.mostrar_confirmacion(&ctx, &view, &p);
+
         // La interfaz se repinta sola aunque no lleguen eventos: así avanzan
         // los medidores, los avisos temporales y los botones "¡Copiado!".
         ui.ctx().request_repaint_after(REPINTADO);
-    }
-}
-
-impl Drop for VozLinkApp {
-    fn drop(&mut self) {
-        if !self.apagado_enviado {
-            self.apagado_enviado = true;
-            self.core.enviar(CoreCmd::Apagar);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn recortar_respeta_el_maximo_y_anade_puntos_suspensivos() {
-        assert_eq!(recortar("hola", 10), "hola");
-        assert_eq!(recortar("hola mundo", 4), "hola…");
-        assert_eq!(recortar("ñandú", 3), "ñan…");
-    }
-
-    #[test]
-    fn iniciales_toma_dos_palabras_o_una() {
-        assert_eq!(iniciales("Ana María"), "AM");
-        assert_eq!(iniciales("  luis  "), "L");
-        assert_eq!(iniciales("   "), "?");
-    }
-
-    #[test]
-    fn color_avatar_es_estable() {
-        let p = paleta();
-        assert_eq!(color_avatar("Ana", &p), color_avatar("Ana", &p));
-        assert!(hay_error(&[LineaRegistro {
-            nivel: Nivel::Error,
-            texto: "x".into()
-        }]));
     }
 }

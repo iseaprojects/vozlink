@@ -4,17 +4,25 @@
 //!
 //! * **Hilo de control** (`audio_thread`): es el único dueño de los `cpal::Stream`.
 //!   Abre/cierra micrófono y altavoz cuando llegan órdenes por `AudioCmd` y
-//!   decodifica el Opus recibido. Los streams de `cpal` no se pueden mover entre
-//!   hilos, por eso viven aquí y no en el hilo de Steam ni en el del núcleo.
-//! * **Hilo de captura** (`hilo_captura`): recibe del callback del micrófono
-//!   bloques mono a la frecuencia del dispositivo, los lleva a 48 kHz, aplica
-//!   ganancia y puerta de ruido, codifica en Opus cada 20 ms y entrega
-//!   `AudioEvent::Frame` al núcleo para que lo envíe por Steam.
-//! * **Callback de salida** (`PlaybackEngine`): toma prestado el `Mixer` bajo su
-//!   mutex, mezcla los flujos decodificados de cada participante aplicando su
-//!   volumen y el volumen general, limita suavemente y convierte al formato del
-//!   dispositivo. Para un dispositivo a 44.1 kHz o 96 kHz hay un resampler
-//!   lineal con estado; a 48 kHz no se toca nada.
+//!   decodifica el Opus recibido y entrega las tramas PCM al callback de salida
+//!   por un anillo SPSC. Los streams de `cpal` no se pueden mover entre hilos,
+//!   por eso viven aquí y no en el hilo de Steam ni en el del núcleo.
+//! * **Hilo de captura** (`hilo_captura`): vacía el anillo de muestras que
+//!   escribe el callback del micrófono, las lleva a 48 kHz, aplica ganancia y
+//!   puerta de ruido, codifica en Opus cada 20 ms y entrega `AudioEvent::Frame`
+//!   al núcleo para que lo envíe por Steam.
+//! * **Callback de captura**: convierte a mono y empuja muestras `f32` a un
+//!   anillo SPSC preasignado; no reserva memoria por bloque.
+//! * **Callback de salida** (`PlaybackEngine`): es el único dueño del `Mixer`.
+//!   Recibe órdenes por otro anillo SPSC, mezcla las tramas decodificadas de
+//!   cada participante con su volumen y el general, limita suavemente y
+//!   convierte al formato del dispositivo. Para un dispositivo a 44.1 kHz o
+//!   96 kHz hay un remuestreador lineal con estado; a 48 kHz no se toca nada.
+//!
+//! El mezclador usa un número fijo de ranuras con buffers PCM preasignados
+//! (`MAX_PARTICIPANTS`), de modo que el callback ni bloquea ni asigna memoria
+//! en el camino normal. Los descartes del jitter buffer se publican con un
+//! atómico y quién está hablando se sigue en el hilo de control.
 //!
 //! # Formato de voz
 //!
@@ -26,13 +34,17 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender, TrySendError};
+use std::sync::mpsc::{channel, sync_channel, Receiver, Sender, SyncSender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{SampleFormat, StreamConfig};
 use opus1::{Application, Bitrate, Channels, InbandFec, OpusDecoder, OpusEncoder, SampleRate};
+use ringbuf::traits::{Consumer, Producer, Split};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+
+use crate::protocol::MAX_PARTICIPANTS;
 
 /// Frecuencia de trabajo de la voz.
 pub const SAMPLE_RATE: u32 = 48_000;
@@ -50,6 +62,15 @@ const MAX_BUFFER_FRAMES: usize = 10;
 const PREBUFFER_FRAMES: usize = 2;
 /// Tiempo máximo esperando ese prebuffer si el emisor va justo de ritmo.
 const PREBUFFER_WAIT: Duration = Duration::from_millis(80);
+/// Huecos de secuencia (en tramas) que se rellenan con FEC/PLC. Un hueco
+/// mayor se acepta como salto sin intentar ocultar tanto silencio.
+const MAX_HUECO_OCULTABLE: u32 = 3;
+/// Un salto de secuencia mayor que esto sólo puede ser un paquete atrasado o
+/// una resincronización tras un parón largo.
+const MAX_SALTO_NORMAL: u32 = 250;
+/// Si la última trama aceptada llegó hace menos que esto, un salto enorme es
+/// un paquete atrasado: se descarta para no romper la detección de huecos.
+const VENTANA_REORDEN: Duration = Duration::from_millis(1000);
 /// Tiempo que la puerta sigue abierta tras detectar voz.
 const HANGOVER: Duration = Duration::from_millis(280);
 /// Cada cuántas tramas (20 ms) se manda un aviso de silencio al estar callado.
@@ -57,9 +78,11 @@ const KEEPALIVE_EVERY: u32 = 25;
 /// Un participante cuenta como «hablando» si su última trama de voz es más
 /// reciente que esto.
 const SPEAKING_HOLD: Duration = Duration::from_millis(300);
-/// Bloques que se acumulan en el canal del callback de captura antes de
-/// descartar (el hilo de captura va muy sobrado, pero un callback nunca bloquea).
-const CAPTURE_QUEUE: usize = 48;
+/// Muestras mono que caben en el anillo de captura (~1 s a 48 kHz).
+const CAPTURE_RING: usize = 48_000;
+/// Órdenes que caben en el anillo hacia el callback de salida. Cada trama PCM
+/// ocupa ~3,9 KiB, así que 256 entradas son ~1 MiB de memoria fija.
+const RENDER_QUEUE: usize = 256;
 
 pub const MIC_GAIN_MIN_DB: f32 = -12.0;
 pub const MIC_GAIN_MAX_DB: f32 = 18.0;
@@ -121,7 +144,7 @@ pub struct AudioShared {
 }
 
 impl AudioShared {
-    fn inicial() -> Self {
+    pub(crate) fn inicial() -> Self {
         let input_drops = Arc::new(AtomicU64::new(0));
         Self {
             input_devices: Vec::new(),
@@ -206,7 +229,11 @@ pub enum AudioEvent {
 pub struct AudioHandle {
     cmd_tx: Sender<AudioCmd>,
     shared: Arc<Mutex<AudioShared>>,
-    mixer: Arc<Mutex<Mixer>>,
+    /// Último instante en que llegó voz decodificada de cada participante.
+    hablantes: Arc<Mutex<HashMap<u32, Instant>>>,
+    /// Tomas descartadas por el jitter buffer, actualizado desde el callback
+    /// de salida sin locks.
+    descartes: Arc<AtomicU64>,
 }
 
 impl AudioHandle {
@@ -232,13 +259,22 @@ impl AudioHandle {
 
     /// Identificadores que están hablando ahora mismo.
     pub fn active_speakers(&self) -> HashSet<u32> {
-        lock(&self.mixer).active_speakers(Instant::now())
+        hablantes_activos(&lock(&self.hablantes), Instant::now())
     }
 
     /// Tramas descartadas por desbordamiento del jitter buffer.
     pub fn buffer_drops(&self) -> u64 {
-        lock(&self.mixer).buffer_drops
+        self.descartes.load(Ordering::Relaxed)
     }
+}
+
+/// Participantes cuya última voz llegó hace menos de [`SPEAKING_HOLD`].
+fn hablantes_activos(hablantes: &HashMap<u32, Instant>, ahora: Instant) -> HashSet<u32> {
+    hablantes
+        .iter()
+        .filter(|(_, t)| ahora.duration_since(**t) < SPEAKING_HOLD)
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 // ============================================================================
@@ -246,17 +282,37 @@ impl AudioHandle {
 // ============================================================================
 
 struct PeerMix {
-    frames: VecDeque<Vec<f32>>,
+    id: Option<u32>,
+    frames: VecDeque<[f32; FRAME_SAMPLES]>,
     /// Momento en que el buffer pasó de vacío a tener audio.
     buffer_started: Option<Instant>,
-    last_voice_at: Option<Instant>,
+    volume: f32,
 }
 
-/// Mezcla PCM de 48 kHz mono de todos los participantes. Lo usan el callback
-/// de salida (bajo mutex) y el hilo de audio.
+impl PeerMix {
+    fn nuevo() -> Self {
+        Self {
+            id: None,
+            frames: VecDeque::with_capacity(MAX_BUFFER_FRAMES + 1),
+            buffer_started: None,
+            volume: 1.0,
+        }
+    }
+
+    fn liberar(&mut self) {
+        self.id = None;
+        self.frames.clear();
+        self.buffer_started = None;
+        self.volume = 1.0;
+    }
+}
+
+/// Mezclador de PCM 48 kHz mono propiedad del callback de salida.
+///
+/// Usa un número fijo de ranuras con buffers preasignados (`MAX_PARTICIPANTS`)
+/// para no reservar ni liberar memoria dentro del callback de tiempo real.
 pub struct Mixer {
-    streams: HashMap<u32, PeerMix>,
-    volumes: HashMap<u32, f32>,
+    slots: Vec<PeerMix>,
     master_volume: f32,
     deafened: bool,
     buffer_drops: u64,
@@ -267,8 +323,7 @@ pub struct Mixer {
 impl Mixer {
     fn new() -> Self {
         Self {
-            streams: HashMap::new(),
-            volumes: HashMap::new(),
+            slots: (0..MAX_PARTICIPANTS).map(|_| PeerMix::nuevo()).collect(),
             master_volume: 1.0,
             deafened: false,
             buffer_drops: 0,
@@ -285,67 +340,72 @@ impl Mixer {
         self.deafened = sordo;
     }
 
-    fn set_volume(&mut self, id: u32, volumen: f32) {
-        self.volumes.insert(id, volumen.clamp(0.0, VOLUME_MAX));
+    fn indice(&self, id: u32) -> Option<usize> {
+        self.slots.iter().position(|s| s.id == Some(id))
     }
 
+    fn indice_libre(&self) -> Option<usize> {
+        self.slots.iter().position(|s| s.id.is_none())
+    }
+
+    fn set_volume(&mut self, id: u32, volumen: f32) {
+        let indice = self.indice(id).or_else(|| self.indice_libre());
+        if let Some(i) = indice {
+            self.slots[i].id = Some(id);
+            self.slots[i].volume = volumen.clamp(0.0, VOLUME_MAX);
+        }
+    }
+
+    #[cfg(test)]
     fn volume(&self, id: u32) -> f32 {
-        self.volumes.get(&id).copied().unwrap_or(1.0)
+        self.indice(id).map_or(1.0, |i| self.slots[i].volume)
     }
 
     /// Encola una trama decodificada de 20 ms para `sender`.
-    fn push_frame(&mut self, sender: u32, mut pcm: Vec<f32>) {
-        if pcm.len() != FRAME_SAMPLES {
-            let mut ajustada = vec![0.0; FRAME_SAMPLES];
-            let n = pcm.len().min(FRAME_SAMPLES);
-            ajustada[..n].copy_from_slice(&pcm[..n]);
-            pcm = ajustada;
-        }
+    fn push_frame(&mut self, sender: u32, pcm: [f32; FRAME_SAMPLES]) {
+        let indice = match self.indice(sender) {
+            Some(i) => i,
+            None => {
+                let Some(i) = self.indice_libre() else {
+                    // No quedan ranuras: no debería ocurrir con el aforo del
+                    // protocolo; se descarta la trama.
+                    return;
+                };
+                self.slots[i].id = Some(sender);
+                i
+            }
+        };
         let ahora = Instant::now();
-        let stream = self.streams.entry(sender).or_insert_with(|| PeerMix {
-            frames: VecDeque::new(),
-            buffer_started: None,
-            last_voice_at: None,
-        });
-        stream.last_voice_at = Some(ahora);
-        if stream.frames.is_empty() {
-            stream.buffer_started = Some(ahora);
-        }
-        while stream.frames.len() >= MAX_BUFFER_FRAMES {
-            stream.frames.pop_front();
+        while self.slots[indice].frames.len() >= MAX_BUFFER_FRAMES {
+            self.slots[indice].frames.pop_front();
             self.buffer_drops += 1;
         }
-        stream.frames.push_back(pcm);
-    }
-
-    /// El emisor avisó de que se calla: deja de contar como «hablando», pero
-    /// las tramas ya encoladas terminan de sonar.
-    fn mark_silent(&mut self, sender: u32) {
-        if let Some(stream) = self.streams.get_mut(&sender) {
-            stream.last_voice_at = None;
+        if self.slots[indice].frames.is_empty() {
+            self.slots[indice].buffer_started = Some(ahora);
         }
+        self.slots[indice].frames.push_back(pcm);
     }
 
     fn clear_streams(&mut self) {
-        self.streams.clear();
+        for slot in &mut self.slots {
+            slot.liberar();
+        }
         self.render_pos = FRAME_SAMPLES;
         self.render_buf.fill(0.0);
     }
 
-    fn retain(&mut self, ids: &HashSet<u32>) {
-        self.streams.retain(|id, _| ids.contains(id));
-        self.volumes.retain(|id, _| ids.contains(id));
+    /// Conserva sólo los flujos y volúmenes de los IDs actuales.
+    fn retain_ids(&mut self, ids: &[u32]) {
+        for slot in &mut self.slots {
+            if slot.id.is_some_and(|id| !ids.contains(&id)) {
+                slot.liberar();
+            }
+        }
     }
 
-    fn active_speakers(&self, ahora: Instant) -> HashSet<u32> {
-        self.streams
-            .iter()
-            .filter(|(_, s)| {
-                s.last_voice_at
-                    .is_some_and(|t| ahora.duration_since(t) < SPEAKING_HOLD)
-            })
-            .map(|(id, _)| *id)
-            .collect()
+    #[cfg(test)]
+    fn frames_de(&self, id: u32) -> Option<usize> {
+        self.indice(id).map(|i| self.slots[i].frames.len())
     }
 
     /// Mezcla la siguiente trama de 20 ms en `render_buf`.
@@ -353,13 +413,10 @@ impl Mixer {
         let ahora = Instant::now();
         self.render_buf.fill(0.0);
 
-        let ids: Vec<u32> = self.streams.keys().copied().collect();
-        for id in ids {
-            let volumen = self.volume(id);
-            let Some(stream) = self.streams.get_mut(&id) else {
-                continue;
-            };
-            if stream.frames.is_empty() {
+        for i in 0..self.slots.len() {
+            let volume = self.slots[i].volume;
+            let stream = &mut self.slots[i];
+            if stream.id.is_none() || stream.frames.is_empty() {
                 stream.buffer_started = None;
                 continue;
             }
@@ -379,8 +436,8 @@ impl Mixer {
             if stream.frames.is_empty() {
                 stream.buffer_started = None;
             }
-            if !self.deafened && volumen > 0.0 && self.master_volume > 0.0 {
-                let ganancia = volumen * self.master_volume;
+            if !self.deafened && volume > 0.0 && self.master_volume > 0.0 {
+                let ganancia = volume * self.master_volume;
                 for (acum, muestra) in self.render_buf.iter_mut().zip(frame.iter()) {
                     *acum += *muestra * ganancia;
                 }
@@ -511,8 +568,33 @@ impl MuestraEntrada for u16 {
     }
 }
 
+/// Orden para el callback de salida. Viaja por un anillo SPSC sin locks.
+#[derive(Clone, Copy)]
+#[allow(clippy::large_enum_variant)] // La trama PCM va inline para no asignar en el callback.
+enum RenderCmd {
+    Frame {
+        sender: u32,
+        pcm: [f32; FRAME_SAMPLES],
+    },
+    SetVolume {
+        id: u32,
+        volume: f32,
+    },
+    SetMaster(f32),
+    SetDeafened(bool),
+    Retain {
+        ids: [u32; MAX_PARTICIPANTS],
+        len: u8,
+    },
+    Reset,
+}
+
 struct PlaybackEngine {
-    mixer: Arc<Mutex<Mixer>>,
+    mixer: Mixer,
+    ordenes: HeapCons<RenderCmd>,
+    descartes: Arc<AtomicU64>,
+    /// Último valor local de `mixer.buffer_drops` volcado al contador atómico.
+    ultimos_descartes: u64,
     rate: u32,
     channels: usize,
     inter: Option<Interpolador>,
@@ -522,22 +604,67 @@ struct PlaybackEngine {
 }
 
 impl PlaybackEngine {
-    fn new(mixer: Arc<Mutex<Mixer>>, rate: u32, channels: usize) -> Self {
+    fn new(
+        mixer: Mixer,
+        ordenes: HeapCons<RenderCmd>,
+        descartes: Arc<AtomicU64>,
+        rate: u32,
+        channels: usize,
+    ) -> Self {
         let inter = (rate != SAMPLE_RATE)
             .then(|| Interpolador::nuevo(SAMPLE_RATE as f64 / rate.max(1) as f64));
         Self {
+            ultimos_descartes: mixer.buffer_drops,
             mixer,
+            ordenes,
+            descartes,
             rate,
             channels: channels.max(1),
             inter,
-            mono_out: Vec::new(),
+            mono_out: Vec::with_capacity(8192),
         }
+    }
+
+    /// Aplica una orden llegada por el anillo (siempre sin bloquear).
+    fn aplicar(&mut self, cmd: RenderCmd) {
+        match cmd {
+            RenderCmd::Frame { sender, pcm } => {
+                self.mixer.push_frame(sender, pcm);
+                let total = self.mixer.buffer_drops;
+                if total > self.ultimos_descartes {
+                    self.descartes
+                        .fetch_add(total - self.ultimos_descartes, Ordering::Relaxed);
+                    self.ultimos_descartes = total;
+                }
+            }
+            RenderCmd::SetVolume { id, volume } => self.mixer.set_volume(id, volume),
+            RenderCmd::SetMaster(volumen) => self.mixer.set_master(volumen),
+            RenderCmd::SetDeafened(sordo) => self.mixer.set_deafened(sordo),
+            RenderCmd::Retain { ids, len } => {
+                let n = usize::from(len).min(ids.len());
+                self.mixer.retain_ids(&ids[..n]);
+            }
+            RenderCmd::Reset => self.mixer.clear_streams(),
+        }
+    }
+
+    fn atender_ordenes(&mut self) {
+        while let Some(cmd) = self.ordenes.try_pop() {
+            self.aplicar(cmd);
+        }
+    }
+
+    #[cfg(test)]
+    fn de_prueba(mixer: Mixer, rate: u32, channels: usize, descartes: Arc<AtomicU64>) -> Self {
+        let (tx, rx) = HeapRb::<RenderCmd>::new(8).split();
+        drop(tx);
+        Self::new(mixer, rx, descartes, rate, channels)
     }
 
     /// Genera `out.len()` muestras a la frecuencia del dispositivo.
     fn render_mono(&mut self, out: &mut [f32]) {
         if self.rate == SAMPLE_RATE {
-            lock(&self.mixer).render_mono(out);
+            self.mixer.render_mono(out);
             return;
         }
         let Some(inter) = self.inter.as_mut() else {
@@ -552,7 +679,7 @@ impl PlaybackEngine {
                 escrito += 1;
                 continue;
             }
-            lock(&self.mixer).render_mono(&mut bloque);
+            self.mixer.render_mono(&mut bloque);
             for &b in &bloque {
                 inter.empujar(b);
             }
@@ -560,6 +687,7 @@ impl PlaybackEngine {
     }
 
     fn fill<T: MuestraSalida>(&mut self, data: &mut [T]) {
+        self.atender_ordenes();
         let canales = self.channels;
         let frames = data.len() / canales;
         if frames == 0 {
@@ -704,7 +832,8 @@ impl Captura {
 /// Hilo de captura: consume bloques mono del micrófono, los lleva a 48 kHz y
 /// produce tramas de 20 ms.
 fn hilo_captura(
-    rx: Receiver<Vec<f32>>,
+    mut rx: HeapCons<f32>,
+    avisos: Receiver<()>,
     tasa_dispositivo: u32,
     shared: Arc<Mutex<AudioShared>>,
     evt_tx: Sender<AudioEvent>,
@@ -730,21 +859,37 @@ fn hilo_captura(
     let mut inter = (tasa_dispositivo != SAMPLE_RATE)
         .then(|| Interpolador::nuevo(tasa_dispositivo as f64 / SAMPLE_RATE as f64));
     let mut acumulado: Vec<f32> = Vec::with_capacity(FRAME_SAMPLES * 2);
+    let mut bloque = [0.0f32; 512];
 
-    while let Ok(bloque) = rx.recv() {
-        if let Some(inter) = inter.as_mut() {
-            for &s in &bloque {
-                inter.empujar(s);
+    loop {
+        let conectado = match avisos.recv_timeout(Duration::from_millis(20)) {
+            Ok(()) | Err(std::sync::mpsc::RecvTimeoutError::Timeout) => true,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => false,
+        };
+        // Drena todo lo que haya dejado el callback de captura en el anillo.
+        loop {
+            let n = rx.pop_slice(&mut bloque);
+            if n == 0 {
+                break;
             }
-            while let Some(s) = inter.salida.pop_front() {
-                acumulado.push(s);
+            let muestras = &bloque[..n];
+            if let Some(inter) = inter.as_mut() {
+                for &s in muestras {
+                    inter.empujar(s);
+                }
+                while let Some(s) = inter.salida.pop_front() {
+                    acumulado.push(s);
+                }
+            } else {
+                acumulado.extend_from_slice(muestras);
             }
-        } else {
-            acumulado.extend_from_slice(&bloque);
+            while acumulado.len() >= FRAME_SAMPLES {
+                captura.procesar(&acumulado[..FRAME_SAMPLES]);
+                acumulado.drain(..FRAME_SAMPLES);
+            }
         }
-        while acumulado.len() >= FRAME_SAMPLES {
-            captura.procesar(&acumulado[..FRAME_SAMPLES]);
-            acumulado.drain(..FRAME_SAMPLES);
+        if !conectado {
+            break;
         }
     }
 }
@@ -755,27 +900,49 @@ fn hilo_captura(
 
 struct Inbound {
     decoder: OpusDecoder,
-    ultimo_seq: Option<u32>,
+    secuencia: Secuencia,
 }
 
-/// Decodifica un paquete Opus y lo encola en el mezclador. Si hay un hueco
-/// pequeño de secuencia, rellena las tramas perdidas con FEC (la última) y PLC
-/// (las anteriores). Devuelve `(tramas_ocultas, errores)`.
+/// Última trama aceptada de un emisor. `cuando` permite distinguir un paquete
+/// atrasado (llegó hace muy poco) de un salto real tras un parón largo.
+#[derive(Default)]
+struct Secuencia {
+    ultimo: Option<u32>,
+    cuando: Option<Instant>,
+}
+
+/// Decodifica un paquete Opus y entrega las tramas PCM al callback `emitir`.
+/// Si hay un hueco pequeño de secuencia, rellena las tramas perdidas con FEC
+/// (la última) y PLC (las anteriores). Devuelve `(tramas_ocultas, errores)`.
 fn decodificar_paquete(
-    mixer: &Arc<Mutex<Mixer>>,
     decoder: &mut OpusDecoder,
-    ultimo_seq: &mut Option<u32>,
-    sender: u32,
+    secuencia: &mut Secuencia,
     seq: u32,
     data: &[u8],
+    emitir: &mut dyn FnMut([f32; FRAME_SAMPLES]),
 ) -> (u64, u64) {
     let mut ocultas = 0u64;
     let mut errores = 0u64;
     let mut pcm = [0.0f32; FRAME_SAMPLES];
+    let ahora = Instant::now();
 
-    if let Some(previo) = *ultimo_seq {
+    if let Some(previo) = secuencia.ultimo {
         let salto = seq.wrapping_sub(previo);
-        if (2..=4).contains(&salto) {
+        if salto == 0 {
+            // Duplicado: la trama ya se reprodujo; repetirla sólo añade eco.
+            return (0, 0);
+        }
+        if salto > MAX_SALTO_NORMAL {
+            let llego_hace_poco = secuencia
+                .cuando
+                .is_some_and(|t| ahora.duration_since(t) < VENTANA_REORDEN);
+            if llego_hace_poco {
+                // Paquete viejo o fuera de orden: se descarta sin tocar la
+                // secuencia para no falsear el siguiente hueco.
+                return (0, 0);
+            }
+            // Salto grande tras un parón: se resincroniza aceptando la trama.
+        } else if (2..=MAX_HUECO_OCULTABLE + 1).contains(&salto) {
             let perdidas = (salto - 1) as usize;
             for i in 0..perdidas {
                 let es_ultima = i + 1 == perdidas;
@@ -787,7 +954,8 @@ fn decodificar_paquete(
                 match resultado {
                     Ok(n) if n > 0 => {
                         let n = n.min(FRAME_SAMPLES);
-                        lock(mixer).push_frame(sender, pcm[..n].to_vec());
+                        pcm[n..].fill(0.0);
+                        emitir(pcm);
                         ocultas += 1;
                     }
                     _ => {
@@ -796,7 +964,8 @@ fn decodificar_paquete(
                         if let Ok(n) = decoder.decode(&[], FRAME_SAMPLES, &mut pcm) {
                             if n > 0 {
                                 let n = n.min(FRAME_SAMPLES);
-                                lock(mixer).push_frame(sender, pcm[..n].to_vec());
+                                pcm[n..].fill(0.0);
+                                emitir(pcm);
                                 ocultas += 1;
                             } else {
                                 errores += 1;
@@ -813,22 +982,29 @@ fn decodificar_paquete(
     match decoder.decode(data, FRAME_SAMPLES, &mut pcm) {
         Ok(n) if n > 0 => {
             let n = n.min(FRAME_SAMPLES);
-            lock(mixer).push_frame(sender, pcm[..n].to_vec());
+            pcm[n..].fill(0.0);
+            emitir(pcm);
         }
         _ => {
             errores += 1;
         }
     }
-    *ultimo_seq = Some(seq);
+    secuencia.ultimo = Some(seq);
+    secuencia.cuando = Some(ahora);
     (ocultas, errores)
 }
 
 /// Decodifica una trama de audio recibida. `voice = false` (o sin datos) marca
 /// al emisor como callado y rompe la secuencia.
+///
+/// Las tramas PCM se envían al callback de salida por un anillo SPSC; aquí no
+/// se toca ningún lock del mezclador (que ya sólo pertenece al callback).
+#[allow(clippy::too_many_arguments)]
 fn ingestar(
     inbound: &mut HashMap<u32, Inbound>,
-    mixer: &Arc<Mutex<Mixer>>,
     shared: &Arc<Mutex<AudioShared>>,
+    hablantes: &Arc<Mutex<HashMap<u32, Instant>>>,
+    render: &mut Option<HeapProd<RenderCmd>>,
     sender: u32,
     seq: u32,
     voice: bool,
@@ -836,9 +1012,9 @@ fn ingestar(
 ) {
     if !voice || data.is_empty() {
         if let Some(flujo) = inbound.get_mut(&sender) {
-            flujo.ultimo_seq = None;
+            flujo.secuencia = Secuencia::default();
         }
-        lock(mixer).mark_silent(sender);
+        lock(hablantes).remove(&sender);
         return;
     }
 
@@ -847,7 +1023,7 @@ fn ingestar(
             Ok(decoder) => {
                 hueco.insert(Inbound {
                     decoder,
-                    ultimo_seq: None,
+                    secuencia: Secuencia::default(),
                 });
             }
             Err(_) => {
@@ -859,14 +1035,27 @@ fn ingestar(
     let Some(flujo) = inbound.get_mut(&sender) else {
         return;
     };
-    let (ocultas, errores) = decodificar_paquete(
-        mixer,
-        &mut flujo.decoder,
-        &mut flujo.ultimo_seq,
-        sender,
-        seq,
-        data,
-    );
+    let mut emitidas = 0usize;
+    let (ocultas, errores) = {
+        let mut emitir = |pcm: [f32; FRAME_SAMPLES]| {
+            emitidas += 1;
+            if let Some(tx) = render.as_mut() {
+                // Si el anillo está lleno se descarta la trama: es preferible
+                // a bloquear el hilo de audio o acumular latencia.
+                let _ = tx.try_push(RenderCmd::Frame { sender, pcm });
+            }
+        };
+        decodificar_paquete(
+            &mut flujo.decoder,
+            &mut flujo.secuencia,
+            seq,
+            data,
+            &mut emitir,
+        )
+    };
+    if emitidas > 0 {
+        lock(hablantes).insert(sender, Instant::now());
+    }
     let mut s = lock(shared);
     s.rx_voice_frames += 1;
     s.plc_frames += ocultas;
@@ -880,7 +1069,9 @@ fn ingestar(
 struct Control {
     host: cpal::Host,
     shared: Arc<Mutex<AudioShared>>,
-    mixer: Arc<Mutex<Mixer>>,
+    hablantes: Arc<Mutex<HashMap<u32, Instant>>>,
+    descartes: Arc<AtomicU64>,
+    render: Option<HeapProd<RenderCmd>>,
     evt_tx: Sender<AudioEvent>,
     input_drops: Arc<AtomicU64>,
     input_stream: Option<cpal::Stream>,
@@ -889,6 +1080,13 @@ struct Control {
 }
 
 impl Control {
+    /// Encola una orden para el callback de salida; nunca bloquea.
+    fn enviar_render(&mut self, cmd: RenderCmd) {
+        if let Some(tx) = self.render.as_mut() {
+            let _ = tx.try_push(cmd);
+        }
+    }
+
     fn refrescar_dispositivos(&mut self) {
         let mut entradas = Vec::new();
         if let Ok(dispositivos) = self.host.input_devices() {
@@ -979,20 +1177,27 @@ impl Control {
         let tasa = config.sample_rate.0;
         let nombre = device.name().unwrap_or_else(|_| "Micrófono".to_string());
 
-        let (tx, rx) = sync_channel::<Vec<f32>>(CAPTURE_QUEUE);
+        let (tx, rx) = HeapRb::<f32>::new(CAPTURE_RING).split();
+        let (aviso_tx, aviso_rx) = sync_channel::<()>(1);
         let shared_hilo = Arc::clone(&self.shared);
         let evt_hilo = self.evt_tx.clone();
         std::thread::Builder::new()
             .name("vozlink-captura".to_string())
-            .spawn(move || hilo_captura(rx, tasa, shared_hilo, evt_hilo))
+            .spawn(move || hilo_captura(rx, aviso_rx, tasa, shared_hilo, evt_hilo))
             .map_err(|e| format!("no se pudo crear el hilo de captura: {e}"))?;
 
         let drops = Arc::clone(&self.input_drops);
         let err_shared = Arc::clone(&self.shared);
         let stream = match formato {
-            SampleFormat::F32 => construir_entrada::<f32>(&device, &config, tx, drops, err_shared),
-            SampleFormat::I16 => construir_entrada::<i16>(&device, &config, tx, drops, err_shared),
-            SampleFormat::U16 => construir_entrada::<u16>(&device, &config, tx, drops, err_shared),
+            SampleFormat::F32 => {
+                construir_entrada::<f32>(&device, &config, tx, aviso_tx, drops, err_shared)
+            }
+            SampleFormat::I16 => {
+                construir_entrada::<i16>(&device, &config, tx, aviso_tx, drops, err_shared)
+            }
+            SampleFormat::U16 => {
+                construir_entrada::<u16>(&device, &config, tx, aviso_tx, drops, err_shared)
+            }
             otro => Err(format!("formato de micrófono no soportado ({otro:?})")),
         }?;
         stream
@@ -1009,6 +1214,7 @@ impl Control {
 
     fn abrir_salida(&mut self) {
         self.output_stream = None;
+        self.render = None;
         {
             let mut s = lock(&self.shared);
             s.output_active = None;
@@ -1052,7 +1258,24 @@ impl Control {
         let tasa = config.sample_rate.0;
         let nombre = device.name().unwrap_or_else(|_| "Altavoz".to_string());
 
-        let engine = PlaybackEngine::new(Arc::clone(&self.mixer), tasa, canales as usize);
+        let mixer = {
+            let s = lock(&self.shared);
+            let mut mixer = Mixer::new();
+            mixer.set_master(s.master_volume);
+            mixer.set_deafened(s.deafened);
+            for (&id, &volumen) in &s.peer_volumes {
+                mixer.set_volume(id, volumen);
+            }
+            mixer
+        };
+        let (tx, rx) = HeapRb::<RenderCmd>::new(RENDER_QUEUE).split();
+        let engine = PlaybackEngine::new(
+            mixer,
+            rx,
+            Arc::clone(&self.descartes),
+            tasa,
+            canales as usize,
+        );
         let err_shared = Arc::clone(&self.shared);
         let stream = match formato {
             SampleFormat::F32 => construir_salida::<f32>(&device, &config, engine, err_shared),
@@ -1063,6 +1286,7 @@ impl Control {
         stream
             .play()
             .map_err(|e| format!("no se pudo iniciar la reproducción: {e}"))?;
+        self.render = Some(tx);
         self.output_stream = Some(stream);
         {
             let mut s = lock(&self.shared);
@@ -1105,16 +1329,18 @@ impl Control {
             }
             AudioCmd::SetInputDevice(sel) => {
                 lock(&self.shared).input_selected = sel;
+                self.refrescar_dispositivos();
                 self.abrir_entrada();
             }
             AudioCmd::SetOutputDevice(sel) => {
                 lock(&self.shared).output_selected = sel;
+                self.refrescar_dispositivos();
                 self.abrir_salida();
             }
             AudioCmd::SetMuted(m) => lock(&self.shared).muted = m,
             AudioCmd::SetDeafened(d) => {
                 lock(&self.shared).deafened = d;
-                lock(&self.mixer).set_deafened(d);
+                self.enviar_render(RenderCmd::SetDeafened(d));
             }
             AudioCmd::SetInRoom(v) => {
                 let mut s = lock(&self.shared);
@@ -1131,9 +1357,9 @@ impl Control {
                 lock(&self.shared).mic_gain = db;
             }
             AudioCmd::SetMasterVolume(v) => {
-                let v = v.clamp(0.0, 1.0);
+                let v = v.clamp(0.0, VOLUME_MAX);
                 lock(&self.shared).master_volume = v;
-                lock(&self.mixer).set_master(v);
+                self.enviar_render(RenderCmd::SetMaster(v));
             }
             AudioCmd::SetGateThreshold(v) => {
                 let min = 10f32.powf(GATE_DB_MIN / 20.0);
@@ -1143,12 +1369,28 @@ impl Control {
             AudioCmd::SetPeerVolume { id, volume } => {
                 let v = volume.clamp(0.0, VOLUME_MAX);
                 lock(&self.shared).peer_volumes.insert(id, v);
-                lock(&self.mixer).set_volume(id, v);
+                self.enviar_render(RenderCmd::SetVolume { id, volume: v });
             }
             AudioCmd::SetRoster(ids) => {
                 let conjunto: HashSet<u32> = ids.into_iter().collect();
                 self.inbound.retain(|id, _| conjunto.contains(id));
-                lock(&self.mixer).retain(&conjunto);
+                lock(&self.hablantes).retain(|id, _| conjunto.contains(id));
+                lock(&self.shared)
+                    .peer_volumes
+                    .retain(|id, _| conjunto.contains(id));
+                let mut lista = [0u32; MAX_PARTICIPANTS];
+                let mut len = 0usize;
+                for id in &conjunto {
+                    if len == MAX_PARTICIPANTS {
+                        break;
+                    }
+                    lista[len] = *id;
+                    len += 1;
+                }
+                self.enviar_render(RenderCmd::Retain {
+                    ids: lista,
+                    len: len as u8,
+                });
             }
             AudioCmd::Ingest {
                 sender,
@@ -1158,8 +1400,9 @@ impl Control {
             } => {
                 ingestar(
                     &mut self.inbound,
-                    &self.mixer,
                     &self.shared,
+                    &self.hablantes,
+                    &mut self.render,
                     sender,
                     seq,
                     voice,
@@ -1168,11 +1411,12 @@ impl Control {
             }
             AudioCmd::ResetPlayback => {
                 self.inbound.clear();
-                {
-                    let mut m = lock(&self.mixer);
-                    m.clear_streams();
-                }
+                lock(&self.hablantes).clear();
+                // Los volúmenes por persona son de la sesión: el participante
+                // 2 de la próxima sala no hereda los del 2 de la anterior.
+                self.enviar_render(RenderCmd::Reset);
                 let mut s = lock(&self.shared);
+                s.peer_volumes.clear();
                 s.rx_voice_frames = 0;
                 s.plc_frames = 0;
                 s.decode_errors = 0;
@@ -1202,7 +1446,8 @@ fn describir_formato(tasa: u32, canales: u16) -> String {
 fn construir_entrada<T>(
     device: &cpal::Device,
     config: &StreamConfig,
-    tx: SyncSender<Vec<f32>>,
+    mut tx: HeapProd<f32>,
+    aviso_tx: SyncSender<()>,
     drops: Arc<AtomicU64>,
     err_shared: Arc<Mutex<AudioShared>>,
 ) -> Result<cpal::Stream, String>
@@ -1210,7 +1455,6 @@ where
     T: cpal::SizedSample + MuestraEntrada + 'static,
 {
     let canales = config.channels.max(1) as usize;
-    let mut mono: Vec<f32> = Vec::new();
     device
         .build_input_stream::<T, _, _>(
             config,
@@ -1218,23 +1462,18 @@ where
                 if data.is_empty() {
                     return;
                 }
-                let frames = data.len() / canales;
-                mono.clear();
-                mono.reserve(frames);
                 for marco in data.chunks(canales) {
                     let mut suma = 0.0f32;
                     for &s in marco {
                         suma += s.a_f32();
                     }
-                    mono.push(suma / marco.len().max(1) as f32);
-                }
-                match tx.try_send(mono.clone()) {
-                    Ok(()) => {}
-                    Err(TrySendError::Full(_)) => {
+                    if tx.try_push(suma / marco.len().max(1) as f32).is_err() {
                         drops.fetch_add(1, Ordering::Relaxed);
                     }
-                    Err(TrySendError::Disconnected(_)) => {}
                 }
+                // Despierta al hilo de captura; si ya hay un aviso pendiente,
+                // no hace falta otro.
+                let _ = aviso_tx.try_send(());
             },
             move |e| {
                 if let Ok(mut s) = err_shared.lock() {
@@ -1273,13 +1512,16 @@ fn audio_thread(
     cmd_rx: Receiver<AudioCmd>,
     evt_tx: Sender<AudioEvent>,
     shared: Arc<Mutex<AudioShared>>,
-    mixer: Arc<Mutex<Mixer>>,
+    hablantes: Arc<Mutex<HashMap<u32, Instant>>>,
+    descartes: Arc<AtomicU64>,
     input_drops: Arc<AtomicU64>,
 ) {
     let mut control = Control {
         host: cpal::default_host(),
         shared,
-        mixer,
+        hablantes,
+        descartes,
+        render: None,
         evt_tx,
         input_drops,
         input_stream: None,
@@ -1288,11 +1530,6 @@ fn audio_thread(
     };
 
     control.refrescar_dispositivos();
-    {
-        // El volumen general y el estado sordo parten de los valores por defecto.
-        let maestro = lock(&control.shared).master_volume;
-        lock(&control.mixer).set_master(maestro);
-    }
     control.abrir_entrada();
     control.abrir_salida();
 
@@ -1336,20 +1573,32 @@ pub fn spawn() -> (AudioHandle, Receiver<AudioEvent>) {
     let (evt_tx, evt_rx) = channel::<AudioEvent>();
 
     let shared = Arc::new(Mutex::new(AudioShared::inicial()));
-    let mixer = Arc::new(Mutex::new(Mixer::new()));
+    let hablantes = Arc::new(Mutex::new(HashMap::new()));
+    let descartes = Arc::new(AtomicU64::new(0));
     let input_drops = lock(&shared).input_drops.clone();
 
     let shared_hilo = Arc::clone(&shared);
-    let mixer_hilo = Arc::clone(&mixer);
+    let hablantes_hilo = Arc::clone(&hablantes);
+    let descartes_hilo = Arc::clone(&descartes);
     let _ = std::thread::Builder::new()
         .name("vozlink-audio".to_string())
-        .spawn(move || audio_thread(cmd_rx, evt_tx, shared_hilo, mixer_hilo, input_drops));
+        .spawn(move || {
+            audio_thread(
+                cmd_rx,
+                evt_tx,
+                shared_hilo,
+                hablantes_hilo,
+                descartes_hilo,
+                input_drops,
+            )
+        });
 
     (
         AudioHandle {
             cmd_tx,
             shared,
-            mixer,
+            hablantes,
+            descartes,
         },
         evt_rx,
     )
@@ -1385,7 +1634,7 @@ mod tests {
         mixer.set_master(1.0);
         mixer.set_volume(2, 0.5);
         for _ in 0..4 {
-            mixer.push_frame(2, vec![0.4; FRAME_SAMPLES]);
+            mixer.push_frame(2, [0.4; FRAME_SAMPLES]);
         }
         let mut out = vec![0.0; FRAME_SAMPLES * 2];
         mixer.render_mono(&mut out);
@@ -1395,8 +1644,8 @@ mod tests {
         assert!((out[FRAME_SAMPLES] - esperado).abs() < 1e-5);
 
         mixer.set_deafened(true);
-        mixer.push_frame(2, vec![0.4; FRAME_SAMPLES]);
-        mixer.push_frame(2, vec![0.4; FRAME_SAMPLES]);
+        mixer.push_frame(2, [0.4; FRAME_SAMPLES]);
+        mixer.push_frame(2, [0.4; FRAME_SAMPLES]);
         let mut sordo = vec![0.0; FRAME_SAMPLES];
         mixer.render_mono(&mut sordo);
         assert!(sordo.iter().all(|&v| v == 0.0));
@@ -1408,30 +1657,43 @@ mod tests {
     }
 
     #[test]
-    fn mezclador_hablando_y_descarte() {
+    fn mezclador_descarta_lo_mas_viejo_y_respeta_el_roster() {
         let mut mixer = Mixer::new();
         for i in 0..(MAX_BUFFER_FRAMES + 3) {
-            mixer.push_frame(7, vec![i as f32 * 0.001; FRAME_SAMPLES]);
+            mixer.push_frame(7, [i as f32 * 0.001; FRAME_SAMPLES]);
         }
         assert_eq!(mixer.buffer_drops, 3);
-        assert!(mixer.active_speakers(Instant::now()).contains(&7));
-        mixer.mark_silent(7);
-        assert!(mixer.active_speakers(Instant::now()).is_empty());
-        let ids: HashSet<u32> = [2, 3].into_iter().collect();
-        mixer.retain(&ids);
-        assert!(mixer.streams.is_empty());
+        assert_eq!(mixer.frames_de(7), Some(MAX_BUFFER_FRAMES));
+
+        mixer.set_volume(2, 0.5);
+        mixer.retain_ids(&[2, 3]);
+        assert_eq!(mixer.frames_de(7), None, "el que ya no está se descarta");
+        assert_eq!(mixer.volume(2), 0.5, "el volumen del que sigue se conserva");
+        assert_eq!(mixer.volume(3), 1.0);
+
+        mixer.retain_ids(&[]);
+        assert_eq!(mixer.volume(2), 1.0, "el volumen se limpia con el roster");
+    }
+
+    #[test]
+    fn hablantes_activos_caducan() {
+        let ahora = Instant::now();
+        let mut mapa = HashMap::new();
+        mapa.insert(7u32, ahora);
+        mapa.insert(8u32, ahora - SPEAKING_HOLD);
+        let activos = hablantes_activos(&mapa, ahora);
+        assert!(activos.contains(&7));
+        assert!(!activos.contains(&8));
     }
 
     #[test]
     fn interpolador_a_44k_no_se_cuelga_y_da_la_mitad() {
-        let mixer = Arc::new(Mutex::new(Mixer::new()));
-        {
-            let mut m = lock(&mixer);
-            for _ in 0..20 {
-                m.push_frame(1, vec![0.3; FRAME_SAMPLES]);
-            }
+        let mut mixer = Mixer::new();
+        for _ in 0..20 {
+            mixer.push_frame(1, [0.3; FRAME_SAMPLES]);
         }
-        let mut engine = PlaybackEngine::new(Arc::clone(&mixer), 44_100, 2);
+        let descartes = Arc::new(AtomicU64::new(0));
+        let mut engine = PlaybackEngine::de_prueba(mixer, 44_100, 2, descartes);
         // 4410 marcos estéreo = 8820 muestras intercaladas.
         let mut data = vec![0.0f32; 4410 * 2];
         engine.fill(&mut data);
@@ -1442,10 +1704,51 @@ mod tests {
         assert_eq!(data[0], data[1]);
 
         // A 96 kHz el motor también genera el doble de muestras sin atascarse.
-        let mut engine96 = PlaybackEngine::new(Arc::clone(&mixer), 96_000, 1);
+        let mut mixer96 = Mixer::new();
+        for _ in 0..20 {
+            mixer96.push_frame(1, [0.3; FRAME_SAMPLES]);
+        }
+        let mut engine96 =
+            PlaybackEngine::de_prueba(mixer96, 96_000, 1, Arc::new(AtomicU64::new(0)));
         let mut data96 = vec![0.0f32; 960];
         engine96.fill(&mut data96);
         assert!(data96[500] > 0.05);
+    }
+
+    #[test]
+    fn el_motor_de_salida_aplica_ordenes_del_anillo_sin_locks() {
+        let (mut tx, rx) = HeapRb::<RenderCmd>::new(32).split();
+        let frames = MAX_BUFFER_FRAMES + 4;
+        for i in 0..frames {
+            let pcm = [0.01 * (i + 1) as f32; FRAME_SAMPLES];
+            assert!(tx.try_push(RenderCmd::Frame { sender: 2, pcm }).is_ok());
+        }
+        let descartes = Arc::new(AtomicU64::new(0));
+        let mut engine =
+            PlaybackEngine::new(Mixer::new(), rx, Arc::clone(&descartes), SAMPLE_RATE, 1);
+        let mut salida = vec![0.0f32; FRAME_SAMPLES * 2];
+        engine.fill(&mut salida);
+        // Las órdenes se aplicaron y el jitter buffer contó sus descartes.
+        assert_eq!(descartes.load(Ordering::Relaxed), 4);
+        assert!(salida.iter().any(|&v| v > 0.0));
+
+        // Silencio maestro llegado por el anillo: la siguiente trama sale a 0.
+        assert!(tx.try_push(RenderCmd::SetMaster(0.0)).is_ok());
+        let mut silencio = vec![1.0f32; FRAME_SAMPLES];
+        engine.fill(&mut silencio);
+        assert!(silencio.iter().all(|&v| v == 0.0));
+
+        // Retirar al participante descarta lo que quedaba encolado.
+        assert!(tx
+            .try_push(RenderCmd::Retain {
+                ids: [9; MAX_PARTICIPANTS],
+                len: 1,
+            })
+            .is_ok());
+        assert!(tx.try_push(RenderCmd::SetMaster(1.0)).is_ok());
+        let mut tras_retain = vec![1.0f32; FRAME_SAMPLES];
+        engine.fill(&mut tras_retain);
+        assert!(tras_retain.iter().all(|&v| v == 0.0));
     }
 
     #[test]
@@ -1517,27 +1820,69 @@ mod tests {
         // Todos los paquetes caben en el protocolo.
         assert!(paquetes.iter().all(|p| p.len() <= OPUS_MAX_BYTES));
 
-        let mixer = Arc::new(Mutex::new(Mixer::new()));
         let mut dec = crear_decoder().expect("decoder");
-        let mut ultimo = None;
+        let mut secuencia = Secuencia::default();
         let mut total_ocultas = 0;
         let mut total_errores = 0;
+        let mut total_frames = 0usize;
         for (i, paquete) in paquetes.iter().enumerate() {
             if i == 4 {
                 // Se pierde la trama 5: el receptor la reconstruye al llegar la 6.
                 continue;
             }
             let seq = i as u32 + 1;
+            let mut emitir = |_pcm: [f32; FRAME_SAMPLES]| total_frames += 1;
             let (ocultas, errores) =
-                decodificar_paquete(&mixer, &mut dec, &mut ultimo, 2, seq, paquete);
+                decodificar_paquete(&mut dec, &mut secuencia, seq, paquete, &mut emitir);
             total_ocultas += ocultas;
             total_errores += errores;
         }
         assert_eq!(total_errores, 0, "Opus no debería fallar al decodificar");
         assert_eq!(total_ocultas, 1, "el hueco de una trama se rellena una vez");
-        // 8 recibidas + 1 oculta = 9 tramas en el jitter buffer.
-        let m = lock(&mixer);
-        assert_eq!(m.buffer_drops, 0);
-        assert_eq!(m.streams.get(&2).map(|s| s.frames.len()), Some(9));
+        // 8 recibidas + 1 oculta = 9 tramas entregadas.
+        assert_eq!(total_frames, 9);
+    }
+
+    #[test]
+    fn duplicados_y_paquetes_atrasados_no_ensucian_la_secuencia() {
+        let mut enc = crear_encoder().expect("encoder");
+        let mut fase = 0.0f32;
+        let mut paquetes = Vec::new();
+        for _ in 0..5 {
+            let t = tono(300.0, &mut fase);
+            let mut buf = [0u8; OPUS_MAX_BYTES + 1];
+            let n = enc.encode(&t, FRAME_SAMPLES, &mut buf).expect("encode");
+            paquetes.push(buf[..n].to_vec());
+        }
+
+        let mut dec = crear_decoder().expect("decoder");
+        let mut secuencia = Secuencia::default();
+        let mut total = 0usize;
+        let mut decodificar = |seq: u32, total: &mut usize| {
+            let mut emitir = |_pcm: [f32; FRAME_SAMPLES]| *total += 1;
+            decodificar_paquete(
+                &mut dec,
+                &mut secuencia,
+                seq,
+                &paquetes[(seq - 1) as usize],
+                &mut emitir,
+            )
+        };
+
+        // 1, 2, 3 en orden.
+        for seq in 1..=3 {
+            assert_eq!(decodificar(seq, &mut total), (0, 0));
+        }
+        assert_eq!(total, 3);
+
+        // Un duplicado y un paquete viejo se ignoran por completo.
+        assert_eq!(decodificar(3, &mut total), (0, 0));
+        assert_eq!(decodificar(2, &mut total), (0, 0));
+        assert_eq!(total, 3);
+
+        // La trama 4 sigue siendo la siguiente: no se inventa un hueco ni PLC.
+        assert_eq!(decodificar(4, &mut total), (0, 0));
+        assert_eq!(total, 4);
+        assert_eq!(secuencia.ultimo, Some(4));
     }
 }

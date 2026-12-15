@@ -24,7 +24,7 @@ fn main() -> eframe::Result {
         Box::new(|cc| {
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             vozlink::gui::aplicar_estilos(&cc.egui_ctx);
-            Ok(Box::new(vozlink::gui::VozLinkApp::new(cc.egui_ctx.clone())))
+            Ok(Box::new(vozlink::gui::VozLinkApp::new(cc)))
         }),
     )
 }

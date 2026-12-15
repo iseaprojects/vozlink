@@ -11,6 +11,7 @@ Una app de escritorio en Rust, estilo Discord y sólo voz por ahora, que abre un
 red **SDR** de Valve.
 
 [![Release](https://img.shields.io/github/v/release/iseaprojects/vozlink?style=flat-square&label=release&color=5865F2)](https://github.com/iseaprojects/vozlink/releases/latest)
+[![CI](https://github.com/iseaprojects/vozlink/actions/workflows/ci.yml/badge.svg)](https://github.com/iseaprojects/vozlink/actions/workflows/ci.yml)
 [![Windows](https://img.shields.io/badge/Windows-10%2F11%20x64-0078D6?style=flat-square&logo=windows11&logoColor=white)](#-descarga)
 [![Rust](https://img.shields.io/badge/Rust-1.98%2B-CE422B?style=flat-square&logo=rust&logoColor=white)](#-compilar-y-probar)
 [![Steam AppID 480](https://img.shields.io/badge/Steam-AppID%20480-1B2838?style=flat-square&logo=steam&logoColor=white)](#-cómo-funciona)
@@ -42,7 +43,8 @@ los demás con un código fácil de compartir.
 | 👥 **Hasta 16 personas** | Anfitrión + 15 invitados, con roster en vivo, silencio, sordera y volumen por persona. |
 | 🛡️ **Moderación** | El anfitrión puede expulsar o bloquear por SteamID, y desbloquear cuando quiera. |
 | 📊 **Telemetría visible** | Ruta (directa o relay), puerto virtual, ping de aplicación y de transporte, tramas y descartes. |
-| 🪟 **Interfaz en español** | Ventana oscura con `egui`/`eframe`, barra de título oscura en Windows y panel de registro redimensionable. |
+| 🪟 **Interfaz en español** | Ventana oscura con `egui`/`eframe`, diseño adaptable a ventanas estrechas, confirmaciones antes de expulsar o cerrar la sala, preferencias persistentes y panel de registro redimensionable. |
+| ⚡ **Audio en tiempo real** | El callback de salida es dueño de su mezclador (ranuras fijas con buffers preasignados) y recibe las tramas por un anillo SPSC: sin locks ni reservas de memoria en el camino normal. |
 
 ---
 
@@ -50,7 +52,9 @@ los demás con un código fácil de compartir.
 
 Descarga la última versión desde **[Releases](https://github.com/iseaprojects/vozlink/releases/latest)** (`VozLink-v0.1.0-win64.zip`).
 
-**Requisitos:** Windows 10/11 de 64 bits, Steam instalado (sólo por sus DLL; no hace falta cuenta ni tener Steam abierto) y micrófono + altavoces o auriculares.
+**Requisitos:** Windows 10/11 de 64 bits y micrófono + altavoces o auriculares.
+El ZIP ya incluye el cliente embebido de Steam: no hace falta tener Steam
+instalado, abierto ni una cuenta de Steam.
 
 1. Descomprime el ZIP.
 2. Ejecuta `vozlink.exe`.
@@ -154,6 +158,8 @@ Invitado C  ──────▶  │    (id 1)    │  ──────▶  
 
 Hilos: **interfaz** (principal), **núcleo**, **Steam** y **audio**. Los streams de `cpal` viven en su hilo de control; captura y reproducción corren en callbacks del sistema.
 
+**Tiempo real.** El callback de captura escribe muestras mono en un anillo SPSC (sin clonar un `Vec` por bloque); el hilo de captura lo vacía, remuestrea y codifica. Al recibir voz, el hilo de control la decodifica y entrega las tramas PCM por otro anillo SPSC al callback de salida. Ese callback es el único dueño del mezclador, así que nunca toma un mutex ni reserva memoria en el camino normal. Los descartes del jitter buffer y quién está hablando se comparten con atómicos o con estructuras que sólo toca el hilo de control, nunca el callback.
+
 <details>
 <summary><strong>Protocolo binario (v1)</strong></summary>
 
@@ -186,12 +192,14 @@ Requisitos: Rust estable (probado con 1.99.1, `x86_64-pc-windows-msvc`) y Visual
 
 ```powershell
 cargo build --release --bin vozlink     # → target\release\vozlink.exe
-cargo test                              # 27 pruebas unitarias
+cargo test                              # 59 pruebas unitarias y del núcleo
 cargo clippy --all-targets -- -D warnings
 cargo run --release                     # abre la ventana
 ```
 
 `build.rs` copia `steam_api64.dll` desde la salida de `steamworks-sys` a `target\<perfil>\` (y a `deps\`, donde Cargo ejecuta tests y binarios de prueba).
+
+Las pruebas de `src/core/estado/pruebas.rs` sustituyen Steam por una red falsa en memoria y el audio por una lista de efectos: cubren altas, PIN, aforo, expulsión, bloqueo y desbloqueo, roster, reenvío de audio, timeouts, PING/PONG y apagado sin red ni hardware. La integración continua (`.github/workflows/ci.yml`) ejecuta formato, Clippy, pruebas y build release en `windows-latest`.
 
 ### Sonda de extremo a extremo por Steam real
 
@@ -234,15 +242,23 @@ Las tres DLL del cliente se copian de la instalación de Steam local. Si `vozlin
 | Ruta | Contenido |
 | --- | --- |
 | `src/main.rs` | Arranque de la ventana (`eframe`): título, tamaño mínimo, tema oscuro |
-| `src/gui.rs` | Toda la interfaz `egui` en español, paleta oscura, barra de título oscura en Windows |
-| `src/core.rs` | Hilo del núcleo: sala en estrella, roster, moderación, timeouts, PING/PONG, vista `AppView` |
+| `src/gui/mod.rs` | Estado de la ventana, preferencias persistentes y confirmaciones |
+| `src/gui/estilos.rs` | Paleta oscura, estilos y widgets reutilizables (botones, tarjetas, medidor) |
+| `src/gui/vistas.rs` | Cabecera, lobby, sala, barra de voz, registro y `eframe::App` |
+| `src/core/mod.rs` | Constantes y API pública del núcleo |
+| `src/core/modelo.rs` | `AppView`, `CoreCmd` y modelos que lee la interfaz |
+| `src/core/estado.rs` | Máquina de estados pura de la sala: roster, moderación, timeouts, PING/PONG |
+| `src/core/estado/pruebas.rs` | Pruebas deterministas con red y audio simulados |
+| `src/core/nucleo.rs` | Hilo envoltorio: canales, drena efectos y publica la vista |
+| `src/core/texto.rs` | Limpieza de apodo, sala, PIN y motivos |
 | `src/steam.rs` | Hilo de Steam: GameServer anónimo + `ISteamNetworkingSockets` (SDR), cola fiable, sondas, bloqueos |
-| `src/audio.rs` | Hilo de audio: captura `cpal` → puerta/ganancia → Opus → eventos; mezclador, jitter buffers, FEC/PLC, salida |
+| `src/audio.rs` | Audio: captura y salida `cpal`, anillos SPSC, puerta/ganancia, Opus, mezclador, jitter buffers, FEC/PLC |
 | `src/protocol.rs` | Mensajes binarios, codificación/descodificación y límites |
 | `src/code.rs` | Código de sala `VZ-...` ↔ SteamID anónimo |
 | `src/steam_bootstrap.rs` | `steam_appid.txt`, localización/copia/descarga de las DLL del cliente |
 | `src/bin/vozlink-probe.rs` | Sonda sin interfaz y suite E2E por Steam |
 | `scripts/empaquetar.ps1` | Compilación release, empaquetado y ZIP |
+| `.github/workflows/ci.yml` | CI: formato, Clippy, pruebas y build release |
 | `docs/` | Logotipo y captura usados en este README |
 
 ---
@@ -250,7 +266,7 @@ Las tres DLL del cliente se copian de la instalación de Steam local. Si `vozlin
 ## ⚠️ Limitaciones y notas
 
 - **Sólo voz.** No hay chat de texto, pantalla compartida ni vídeo.
-- **Sin persistencia.** Apodo, sala, PIN, dispositivos, volúmenes y bloqueos viven sólo mientras el proceso está abierto.
+- **Persistencia parcial.** Se guardan apodo, nombre de sala, dispositivos elegidos, ganancia, puerta de ruido, volumen general, preferencia de relay y visibilidad del registro. No se guardan PIN, código de sala, bloqueos ni volumen por persona: eso dura lo que dure el proceso.
 - **Una sala por proceso.** Para probar entre dos personas en el mismo PC hacen falta dos ventanas de VozLink.
 - **El anfitrión es el centro.** Reenvía el audio de todos y mantiene el roster; si se va, la sala se cierra.
 - **Verificación física de voz.** El pipeline (Opus ida y vuelta, FEC/PLC, mezcla, remuestreo, puerta de ruido) está cubierto por pruebas unitarias y el hilo de audio arranca en la sonda, pero la suite automática no reproduce micrófono real ni comprueba acústicamente altavoces: eso depende del hardware de cada equipo.

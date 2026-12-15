@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  calidad:
+    name: Formato, Clippy, pruebas y build
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Instalar Rust estable
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Caché de Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Comprobar formato
+        run: cargo fmt --all -- --check
+
+      - name: Clippy (errores = warnings)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Pruebas unitarias y del núcleo
+        run: cargo test --all-targets
+
+      - name: Compilar release
+        run: cargo build --release --bin vozlink
