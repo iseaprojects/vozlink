@@ -4,7 +4,7 @@
 **Repo:** `C:\Users\gigaw\projects\vozlink`
 **Remoto:** `https://github.com/iseaprojects/vozlink` · rama `main`
 **Punto de partida:** commit `32832be` («README renovado con logotipo, captura y badges; LICENSE MIT; ZIP de release en empaquetar.ps1»), etiqueta `v0.1.0`.
-**Estado:** todo lo descrito aquí se sube en el commit que añade este mismo archivo. `git log -1 --stat` muestra el commit exacto.
+**Estado:** integrado y subido a `origin/main` en el commit `4f0db53` (y el commit posterior que actualiza este documento). CI verde: run `49530299075`. `git log -1 --stat` muestra el último commit.
 
 Este documento es para el siguiente agente: qué se cambió, cómo se verificó, dónde está cada pieza y qué queda pendiente. Los cambios de la revisión inicial (turno 1) estaban sin commitear y se incluyen aquí junto con la refactorización, las pruebas, el audio en tiempo real, la UI y la CI (turno 2).
 
@@ -183,7 +183,7 @@ Nuevo `.github/workflows/ci.yml`:
   5. `cargo clippy --all-targets -- -D warnings`
   6. `cargo test --all-targets`
   7. `cargo build --release --bin vozlink`
-- El YAML se validó localmente con PyYAML (`jobs: ['calidad']`). Al momento de escribir esto **no se había ejecutado aún en GitHub**; se espera que corra con el push. `gh` está autenticado como `iseaprojects` con scopes `repo` y `workflow`.
+- El YAML se validó localmente con PyYAML (`jobs: ['calidad']`). Se ejecutó en GitHub tras el push: run `49530299075` (<https://github.com/iseaprojects/vozlink/actions/runs/49530299075>), **conclusión `success`**, con todos los pasos verdes (formato, Clippy, pruebas y build release). `gh` está autenticado como `iseaprojects` con scopes `repo` y `workflow`.
 - No se añadió workflow de release; el empaquetado sigue siendo `scripts/empaquetar.ps1` (no se puede ejecutar en CI sin las DLL de Steam).
 
 ---
@@ -206,6 +206,7 @@ Nuevo `.github/workflows/ci.yml`:
 | `cargo test --all-targets` | **59 passed, 0 failed** (main y probe con 0) |
 | `cargo build --bins` + `target\debug\vozlink-probe.exe suite` | **34 PASS, 0 FAIL** (Steam real, ejecución final tras todos los cambios) |
 | `scripts\empaquetar.ps1` | release compilada, ZIP regenerado |
+| Workflow CI en GitHub (run `49530299075`) | **success**; formato, Clippy, pruebas y build release verdes |
 | Arranque/cierre de la ventana | abrió, creó sala, cerró con código 0; sin eventos de crash |
 | Persistencia | `%APPDATA%\VozLink\data\app.ron` con `vozlink-preferencias` |
 
