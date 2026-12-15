@@ -1,4 +1,4 @@
-VozLink 0.1.0 — Charlas de voz por Steam, sin cuentas
+VozLink 0.1.1 — Charlas de voz por Steam, sin cuentas
 =====================================================
 
 Contenido de esta carpeta

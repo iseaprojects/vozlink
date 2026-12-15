@@ -4,7 +4,7 @@
 **Repo:** `C:\Users\gigaw\projects\vozlink`
 **Remoto:** `https://github.com/iseaprojects/vozlink` · rama `main`
 **Punto de partida:** commit `32832be` («README renovado con logotipo, captura y badges; LICENSE MIT; ZIP de release en empaquetar.ps1»), etiqueta `v0.1.0`.
-**Estado:** integrado y subido a `origin/main` en el commit `4f0db53` (y el commit posterior que actualiza este documento). CI verde: run `49530299075`. `git log -1 --stat` muestra el último commit.
+**Estado:** integrado y subido a `origin/main` en el commit `4f0db53` (y los commits posteriores que actualizan este documento y la versión). CI verde: run `49530299075` y el del commit de documentación. Se publica como **release `v0.1.1`** con el ZIP `VozLink-0.1.1-win64.zip`. `git log -1 --stat` muestra el último commit.
 
 Este documento es para el siguiente agente: qué se cambió, cómo se verificó, dónde está cada pieza y qué queda pendiente. Los cambios de la revisión inicial (turno 1) estaban sin commitear y se incluyen aquí junto con la refactorización, las pruebas, el audio en tiempo real, la UI y la CI (turno 2).
 
@@ -192,7 +192,7 @@ Nuevo `.github/workflows/ci.yml`:
 
 - `README.md`: badge de CI, fila de ventajas de UI, fila y párrafo de audio en tiempo real, contador `59 pruebas`, párrafo de pruebas del núcleo/CI, tabla de estructura actualizada y limitación de persistencia parcial.
 - `LEEME.txt`: confirmación de acciones destructivas y descripción de qué se guarda y qué no.
-- `dist/VozLink-0.1.0-win64.zip` se regeneró con `scripts\empaquetar.ps1` (16 927 146 bytes en la última compilación); **`dist/` y `target/` están en `.gitignore` y no se suben**.
+- `dist/VozLink-0.1.1-win64.zip` se regeneró con `scripts\empaquetar.ps1` (16 927 172 bytes; SHA-256 `9525208D7DD010AE05787ACE3BEBF0F075D44CD6B207EFA8022AA725D2F9972D`); **`dist/` y `target/` están en `.gitignore` y no se suben**. Se adjunta como asset de la release `v0.1.1`.
 - `Cargo.toml`: `eframe = { version = "0.37.0", features = ["persistence"] }`, `serde = { version = "1", features = ["derive"] }`, `ringbuf = "0.6"`; `Cargo.lock` actualizado.
 
 ---
@@ -232,7 +232,7 @@ La sonda E2E cubre la red real de Steam; **no** verifica acústicamente micrófo
 4. **Pruebas**: el modal de confirmación no tiene prueba visual/automatizada; se podría cubrir con egui headless o una prueba de la lógica de estado de `Confirmacion`. También faltan pruebas de integración de `Nucleo` (canales reales) y de `AudioShared` bajo concurrencia.
 5. **CI en GitHub**: comprobar la primera ejecución del workflow tras el push (`gh run list --workflow ci.yml` / `gh run watch`). Si falla por versión de Rust o por el runner, ajustar. `rust-version = "1.98"` en `Cargo.toml` pero CI usa estable; opcionalmente fijar toolchain.
 6. **Features de producto no hechas**: *push-to-talk* con atajo global, marcas de tiempo en el registro, exportar registro, confirmación para salir como invitado, migración de anfitrión, historial de salas. La persistencia guarda preferencias, pero no PIN, código de sala, bloqueos ni volumen por persona (por diseño).
-7. **Higiene**: el repo tiene etiqueta `v0.1.0` sobre el commit anterior; si se va a publicar esta tanda como release, crear nueva etiqueta/versión y regenerar ZIP. `dist/` no está versionado.
+7. **Higiene**: la etiqueta/release `v0.1.0` sigue apuntando al commit anterior (`32832be`) y conserva su ZIP antiguo. Esta tanda está publicada como `v0.1.1`; para próximos cambios, subir `Cargo.toml`, regenerar con `scripts\empaquetar.ps1` y crear nueva etiqueta/release. `dist/` no está versionado.
 
 ---
 
